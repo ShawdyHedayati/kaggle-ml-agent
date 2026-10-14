@@ -132,6 +132,8 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
         split=SplitPolicy(random_state=config.seed, stratify=is_classification),
         cv=CVPlan(
             strategy=strategy,
+            # 1000 is our call, not a requirement. Fewer folds on small data so
+            # the test folds aren't tiny.
             n_splits=5 if profile.n_rows >= 1000 else 3,
             scoring=scoring,
             search_method="GridSearchCV",

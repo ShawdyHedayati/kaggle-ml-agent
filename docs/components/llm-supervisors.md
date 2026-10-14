@@ -44,7 +44,8 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
   scoring `accuracy` + `f1_macro`.
 - Regression: `KFold`, unstratified split, `DummyRegressor`, scoring MAE, RMSE, `r2`.
 - Scaling is on when any candidate is coefficient based.
-- `n_splits` is 5 when the profile has at least 1000 rows, otherwise 3.
+- `n_splits` is 5 when the profile has at least 1000 rows, otherwise 3. The 1000-row
+  cutoff is a team choice, not from the requirements.
 - `split.random_state` is copied from `RunConfig.seed`; `test_size` is 0.2.
 
 ### Plan gate (`review_plan`)
