@@ -68,8 +68,8 @@ Goal: everyone can build, test, and open a PR. Roles picked. Biggest unknowns sp
 - [ ] B: review and merge v0 contracts in `agents/models.py` with input from everyone
 
 **Feasibility spikes** (timeboxed, 2 to 4 hours each, results in `docs/spikes/`):
-- [ ] A: which LLMs can we actually reach? (Ollama on our laptops, sponsor key, HPC)
-- [ ] A: can a small model (llama3.1:8b / flash) return valid structured output reliably?
+- [x ] A: which LLMs can we actually reach? (Ollama on our laptops, sponsor key, HPC)
+- [x ] A: can a small model (llama3.1:8b / flash) return valid structured output reliably?
 - [ ] B: hello-world pydantic-graph with 3 nodes, a retry, and a pause/resume
 - [ ] C: pick the car dataset; does a plain sklearn pipeline run under 3 min on a laptop?
 - [ ] D: what does a JSONL log for one fake run look like, and how many tokens is it?
@@ -82,7 +82,7 @@ Goal: pure-Python pipeline works end to end with no graph and no LLM.
 - C: `profile_dataset`, `infer_task`, `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate`
 - D: `JsonlMemory` append/read, `RunStore` protocol, SQLite skeleton
 - B: node definitions + transitions table in docs, graph skeleton with stub nodes
-- A: offline planner (`provider="none"`), plan schema, pre-execution gate (deterministic)
+- A: offline planner (provider="none"), plan schema, pre-execution gate (deterministic) — done, PR #4. Plan gate deterministic half also landed early (Sprint 3 scope), plus 48 tests and 6 contract tests against B's types.
 - E: CLI wiring to harness, Kaggle download, input manifest with SHA-256 (FR-002)
 
 ### Sprint 2: Orchestrator (Oct 19 to Nov 1)
