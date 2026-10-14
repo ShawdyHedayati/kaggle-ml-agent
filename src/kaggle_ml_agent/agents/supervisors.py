@@ -33,6 +33,10 @@ IMBALANCE_THRESHOLD = 0.20
 
 _STRATIFIED = {"StratifiedKFold"}
 
+# RandomForest and LightGBM work for both, so they're in neither set.
+_CLASSIFICATION_ONLY = {"LogisticRegression"}
+_REGRESSION_ONLY = {"Ridge", "Lasso"}
+
 _REGRESSION_ERROR_METRICS = {
     "neg_mean_absolute_error",
     "neg_root_mean_squared_error",
@@ -52,11 +56,11 @@ def _grid_size(param_grid: Mapping[str, Sized]) -> int:
 
 
 def _metrics_fit_task(plan: ExecutionPlan) -> str | None:
-    """Returns what's wrong, or None if the metrics match the task.
+    """Return what's wrong with cv.scoring, or None if it fits the task.
 
     FR-5.1 names MAE, RMSE and R2 for regression and accuracy and F1 for
-    classification. I'm reading that as: an error metric plus R2, or accuracy
-    plus some kind of F1.
+    classification. I'm reading that as an error metric plus R2, or accuracy
+    plus some F1.
     """
     scoring = set(plan.cv.scoring)
 
@@ -82,12 +86,10 @@ def review_plan(
 ) -> SupervisorReview:
     """FR-008. Runs before any non-baseline model is fitted.
 
-    Takes the profile as well as the plan, because whether the class split is
-    imbalanced is a fact about the data and not about the plan.
+    Needs the profile too, since imbalance is about the data, not the plan.
 
-    Findings come back as REVISE while iterations remain and REJECT once
-    config.max_iterations is spent, so the graph has a terminal state to route
-    to instead of looping.
+    Problems give REVISE until config.max_iterations is used up, then REJECT,
+    so the graph has somewhere to end instead of looping.
     """
     evidence: list[str] = []
     recommendations: list[str] = []
@@ -100,6 +102,15 @@ def review_plan(
             f"Baseline is {plan.baseline} but the task is {plan.framing.task_type.value}"
         )
         recommendations.append(f"Use {wants}")
+
+    # The Literal only checks the name is on the allowlist, not that it fits
+    # the task. LogisticRegression on a regression target would still validate.
+    task = plan.framing.task_type
+    wrong = _REGRESSION_ONLY if task is TaskType.CLASSIFICATION else _CLASSIFICATION_ONLY
+    for candidate in plan.candidates:
+        if candidate.estimator in wrong:
+            evidence.append(f"{candidate.estimator} doesn't fit a {task.value} task")
+            recommendations.append(f"Swap {candidate.estimator} for a {task.value} model")
 
     # The rule the Sprint 0 spike turned up. llama3.1:8b picked plain KFold on
     # an 11% positive class in 15 of 20 plans and every one passed validation.
@@ -121,8 +132,8 @@ def review_plan(
             )
             recommendations.append("Set split.stratify=True")
 
-    # FR-4.1. max_param_combinations is capped by the schema, the grid it
-    # describes is not, so check the real thing.
+    # FR-4.1. The schema caps max_param_combinations but not the grid itself,
+    # so count the actual grid.
     for candidate in plan.candidates:
         size = _grid_size(candidate.param_grid)
         if size > plan.cv.max_param_combinations:
@@ -140,8 +151,7 @@ def review_plan(
         evidence.append("Plan includes a coefficient-based estimator but apply_scaling is False")
         recommendations.append("Scale the numeric features or drop that estimator")
 
-    # NFR-4. Two identical runs have to match, so the plan's seed has to be the
-    # one the run was configured with.
+    # NFR-4. If the plan has its own seed, two identical runs won't match.
     if plan.split.random_state != config.seed:
         evidence.append(
             f"Plan seed is {plan.split.random_state} but the run is configured with {config.seed}"
@@ -182,9 +192,11 @@ def review_plan(
 
 
 def _read_header(path: Path) -> list[str] | None:
-    """Pull just the column names, so we don't load the file to check a name."""
+    """Read only the header so I don't load the whole file to check one name."""
+    # utf-8-sig strips the BOM Excel adds. Plain utf-8 leaves it on the first
+    # column name and the target match fails.
     try:
-        with path.open(newline="", encoding="utf-8") as f:
+        with path.open(newline="", encoding="utf-8-sig") as f:
             return next(csv.reader(f))
     except (OSError, StopIteration, UnicodeDecodeError):
         return None
@@ -194,11 +206,10 @@ def review_pre_execution(
     dataset_path: str | Path,
     plan: ExecutionPlan,
 ) -> SupervisorReview:
-    """Check the file and the target column before anything runs.
+    """Check the file and target column before anything runs.
 
-    REJECT when the run genuinely can't proceed, REVISE when the plan is
-    fixable. A missing target column is a REVISE rather than a REJECT, because
-    ask_user can supply the right name (FR-6.2).
+    REJECT if the run can't go ahead, REVISE if the plan can be fixed. A missing
+    target is REVISE because ask_user can get the right name (FR-6.2).
     """
     path = Path(dataset_path)
     evidence: list[str] = []
@@ -278,4 +289,3 @@ def review_pre_execution(
 
 
 # TODO(area-a): review_outcome lands in Sprint 2, review_final in Sprint 3.
-# Rules for both are written up in docs/supervisor-rules.md.

@@ -16,8 +16,8 @@ from pydantic import BaseModel, Field
 
 from .models import TaskType
 
-# The five the calibration allows (FR-2.2). Anything else is a plan rejection,
-# which is how the model's choices stay bounded.
+# The five the calibration allows (FR-2.2). Anything else fails validation,
+# which keeps the model's choices bounded.
 Estimator = Literal[
     "Ridge",
     "Lasso",
@@ -71,8 +71,7 @@ class PreprocessingPlan(BaseModel):
 class SplitPolicy(BaseModel):
     """FR-011 plus FR-3.3.
 
-    random_state is copied off RunConfig.seed so the plan is self-describing in
-    the audit trail.
+    random_state comes from RunConfig.seed so the audit trail shows the seed.
     """
 
     test_size: float = 0.2
@@ -81,7 +80,7 @@ class SplitPolicy(BaseModel):
 
 
 class CVPlan(BaseModel):
-    """FR-012. Folds capped at 5 and the grid at 10 by the calibration."""
+    """FR-012. Calibration caps folds at 5 and the grid at 10."""
 
     strategy: CVStrategy
     n_splits: Literal[3, 5]
@@ -91,7 +90,7 @@ class CVPlan(BaseModel):
 
 
 class ExecutionPlan(BaseModel):
-    """What the planner produces and the Plan gate checks.
+    """What the planner makes and the plan gate checks.
 
     TODO(area-a): propose for promotion into models.py once it stops moving,
     since Area C needs it too.

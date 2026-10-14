@@ -1,7 +1,7 @@
 """LLM planning via pydantic-ai, plus a fixed offline planner.
 
 Owner: Area A (Bellarose).
-Requirements: FR-2.1, FR-2.2, FR-006, NFR-003, NFR-008 (offline mode), NFR-2 (backoff).
+Requirements: FR-2.1, FR-2.2, FR-006, NFR-003, NFR-008 (offline mode).
 
 The planner returns typed plan objects only. It never fits models or edits data.
 `provider="none"` must return a fixed deterministic plan so tests and demos run offline.
@@ -25,10 +25,10 @@ from .models import RunConfig, TaskType
 
 
 class ProfileInput(BaseModel):
-    """The bit of the dataset profile the planner needs.
+    """The part of the dataset profile the planner needs.
 
-    TODO: swap for Kyle's DatasetProfile once ml_tools lands. These field
-    names are my guess at what it'll expose.
+    TODO: swap for Kyle's DatasetProfile once ml_tools lands. Field names are
+    my guess at what it'll have.
     """
 
     target_column: str
@@ -40,8 +40,8 @@ class ProfileInput(BaseModel):
     has_missing_values: bool = False
 
 
-# Linear models need scaled features, trees don't. Kept explicit so the
-# scaling_reason we write is actually true.
+# Linear models need scaling, trees don't. Listed out so scaling_reason
+# is actually true.
 _NEEDS_SCALING = {"Ridge", "Lasso", "LogisticRegression"}
 
 
@@ -83,12 +83,12 @@ def _candidates_for(task: TaskType) -> list[CandidateModel]:
 
 
 def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
-    """Build a plan from fixed rules. Same inputs always give the same plan."""
+    """Build a plan from fixed rules. Same inputs, same plan."""
     is_classification = profile.task_type is TaskType.CLASSIFICATION
     candidates = _candidates_for(profile.task_type)
 
-    # Scale if any candidate needs it. Cheap for the trees and it keeps the
-    # preprocessing identical across candidates, so the comparison is fair.
+    # Scale if any candidate needs it. Doesn't hurt the trees and keeps
+    # preprocessing the same for every candidate, so the comparison is fair.
     needs_scaling = any(c.estimator in _NEEDS_SCALING for c in candidates)
     if needs_scaling:
         scaling_reason = "At least one candidate is distance or coefficient based"

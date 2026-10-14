@@ -50,19 +50,23 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
 ### Plan gate (`review_plan`)
 Deterministic checks, all collected before a verdict:
 1. Baseline matches the task type.
-2. If classification and the minority class is under `IMBALANCE_THRESHOLD` (0.20):
+2. Each candidate fits the task type: LogisticRegression only on classification,
+   Ridge and Lasso only on regression. RandomForest and LightGBM are fine on both.
+3. If classification and the minority class is under `IMBALANCE_THRESHOLD` (0.20):
    CV must be stratified and the split must be stratified.
-3. Each candidate's grid size (product of value-list lengths) is within
+4. Each candidate's grid size (product of value-list lengths) is within
    `cv.max_param_combinations`.
-4. Scaling is on if any candidate is Ridge, Lasso, or LogisticRegression.
-5. `split.random_state` equals `config.seed`.
-6. Scoring fits the task: regression needs an MAE/MSE/RMSE metric and `r2`;
+5. Scaling is on if any candidate is Ridge, Lasso, or LogisticRegression.
+6. `split.random_state` equals `config.seed`.
+7. Scoring fits the task: regression needs an MAE/MSE/RMSE metric and `r2`;
    classification needs `accuracy` and an F1 variant.
 
 No findings: `ACCEPT`. Findings with `iteration < config.max_iterations`: `REVISE`.
 Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidence line.
 
 ### Pre-execution gate (`review_pre_execution`)
+- Reads only the header row, as `utf-8-sig` so a BOM from Excel doesn't end up in
+  the first column name.
 - Path missing, not a file, or header unreadable (empty, non-UTF-8): `REJECT`.
 - Target column missing: `REVISE`, suggesting a case-only match if one exists,
   otherwise asking the user (FR-6.2).
@@ -83,17 +87,18 @@ Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidenc
 - `IMBALANCE_THRESHOLD` in `supervisors.py`: 0.20. Team choice, not from the requirements.
 
 ## Tests
-`tests/test_sprint1.py`, offline: offline planner determinism and rules, each
-plan-gate check, the pre-execution gate cases, and schema rejection of an unknown
-estimator, a fold count of 7, and a search budget of 50.
+All offline. Shared fixtures are in `tests/unit/conftest.py`.
+- `tests/unit/test_plan_generator.py`: offline planner determinism and rules, and schema
+  rejection of an unknown estimator, a fold count of 7, and a search budget of 50.
+- `tests/unit/test_supervisors.py`: each plan-gate check (including estimator vs. task in
+  both directions) and the pre-execution gate cases, including a CSV with a BOM.
 
 ## Known limitations
 - Live LLM planning (pydantic-ai) and retry backoff are not implemented.
 - `outcome` and `final_answer` gates are not implemented.
 - `ProfileInput` is provisional until Area C's dataset profile lands.
-- The plan gate does not check that each estimator suits the task type
-  (e.g. Ridge on a classification task).
 
 ## Changelog
 - 2026-09-29: scaffold created
 - 2026-10-14: offline planner, plan schema, plan gate, and pre-execution gate
+- 2026-10-14: plan gate checks estimator vs. task; pre-execution gate handles a BOM
