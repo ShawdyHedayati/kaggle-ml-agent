@@ -18,12 +18,12 @@
 /docs/components/state-machine.md               @ISAK_HANDLE @KYLE_HANDLE
 
 # Area C: scikit-learn ML tools (Kyle)
-/src/kaggle_ml_agent/ml_tools/                  @KYLE_HANDLE @SPENCER_HANDLE
-/docs/components/ml-tools.md                    @KYLE_HANDLE @SPENCER_HANDLE
+/src/kaggle_ml_agent/ml_tools/                  @KYLE_HANDLE @spencerpcode-cmd
+/docs/components/ml-tools.md                    @KYLE_HANDLE @spencerpcode-cmd
 
 # Area D: memory, JSONL, snapshots, compaction (Spencer)
-/src/kaggle_ml_agent/memory/                    @SPENCER_HANDLE @ShawdyHedayati
-/docs/components/memory.md                      @SPENCER_HANDLE @ShawdyHedayati
+/src/kaggle_ml_agent/memory/                    @spencerpcode-cmd @ShawdyHedayati
+/docs/components/memory.md                      @spencerpcode-cmd @ShawdyHedayati
 
 # Area E: CLI, Kaggle, harness, tests, repo infra (Shawdy)
 /src/kaggle_ml_agent/cli.py                     @ShawdyHedayati @BELLAROSE_HANDLE

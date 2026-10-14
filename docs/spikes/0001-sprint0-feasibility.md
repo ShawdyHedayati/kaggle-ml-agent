@@ -55,10 +55,22 @@ headings below. Real results only: commands run, versions, numbers, what broke.
 - What was needed to make snapshot save/restore work (node serialization)?
 
 ### What we tried
+- Wrote a standalone script with a standard library that writes a fake run containing 8 events that allots one JSON object per line.
+- Each event uses the same schema:('run_id', 'ts', 'stage', 'kind', 'payload'.)
+
 
 ### Results
+ - Example of single output:
+{"run_id":"spike-run-001","ts":"2026-10-14T23:23:17.032380Z","stage":"ingest","kind":"transition","payload":{"to":"profile","rows":500,"cols":9}}
 
+- 8 Events
+- 1195 Characters
+- ~300 Estimated tokens
+- ~35-40 Tokens per event
 ### Recommendation
+- JSONL is fine for size: each run being aronud 300 tokens is far below the line of 8k in terms of compaction. By not having LLM prompts we shouldn't need to worry about token budget issues.
+
+- Pydantic doesn't have built in data persistance, next step will be to create a node registry in order to allow for snapshots to be made of python objects to be translated into JSON
 
 ---
 
