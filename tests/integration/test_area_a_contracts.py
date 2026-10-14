@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from kaggle_ml_agent.agents.llm_models import ExecutionPlan
 from kaggle_ml_agent.agents.models import (
     Decision,
@@ -33,6 +35,7 @@ def _profile():
     )
 
 
+@pytest.mark.integration
 def test_my_review_fits_isaks_critique_log():
     """WorkflowState.validation_critique_log is typed list[SupervisorReview].
     What my gate returns has to go in there without conversion."""
@@ -47,6 +50,7 @@ def test_my_review_fits_isaks_critique_log():
     assert state.validation_critique_log[0].decision is Decision.ACCEPT
 
 
+@pytest.mark.integration
 def test_state_round_trips_through_json():
     """Spencer writes a snapshot and reads it back on resume (FR-019). If my
     review can't survive that, resume loses the audit trail."""
@@ -64,6 +68,7 @@ def test_state_round_trips_through_json():
     assert reloaded.outcome is RunOutcome.COMPLETED
 
 
+@pytest.mark.integration
 def test_review_fits_in_an_event_payload():
     """Spencer logs reviews as events. The payload is dict[str, Any], so the
     review has to dump to something JSON can hold."""
@@ -88,6 +93,7 @@ def test_review_fits_in_an_event_payload():
     assert "\n" not in line
 
 
+@pytest.mark.integration
 def test_plan_round_trips_through_json():
     """Kyle's executor reads the plan back out of the snapshot."""
     config = RunConfig(dataset="churn.csv")
@@ -99,6 +105,7 @@ def test_plan_round_trips_through_json():
     assert reloaded.cv.strategy == "StratifiedKFold"
 
 
+@pytest.mark.integration
 def test_plan_seed_matches_run_config():
     """Two people can set a seed. They have to agree or NFR-4 breaks."""
     config = RunConfig(dataset="churn.csv", seed=1234)
@@ -107,6 +114,7 @@ def test_plan_seed_matches_run_config():
     assert plan.split.random_state == config.seed
 
 
+@pytest.mark.integration
 def test_gate_respects_the_configured_revision_budget():
     """The budget is Isak's RunConfig.max_iterations, not a number I made up."""
     config = RunConfig(dataset="churn.csv", max_iterations=1)
