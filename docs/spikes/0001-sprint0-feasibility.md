@@ -41,10 +41,31 @@ headings below. Real results only: commands run, versions, numbers, what broke.
 - Which car dataset? Does a plain sklearn pipeline finish under 3 minutes on a laptop?
 
 ### What we tried
+- Throwaway script (not committed) run with the project venv on
+  `tests/fixtures/cars_small.csv` (60 rows; columns `make, year, mileage, fuel,
+  engine_size, price`; target `price`).
+- Pipeline: `ColumnTransformer` (numeric: median impute + `StandardScaler`;
+  categorical: most-frequent impute + `OneHotEncoder(handle_unknown="ignore")`),
+  80/20 `train_test_split(random_state=42)`, 3-fold CV on train, then fit and score
+  on test. Models: `DummyRegressor` and `RandomForestRegressor(n_estimators=200, random_state=42)`.
+- Environment: Python 3.12.4, scikit-learn 1.9.1, pandas 3.0.6, macOS arm64 laptop.
 
 ### Results
+| Model | CV MAE (train, 3-fold) | Test MAE |
+| -- | -- | -- |
+| Dummy (mean) | 6791 | 6276 |
+| Random forest | 3588 | 2570 |
+
+- Total wall time for both models (CV + fit + predict): **0.39 s**.
+- No issues with missing values in `mileage`; preprocessing fit inside the pipeline only.
+- Not yet done: the real Kaggle car dataset has not been picked or timed, so the
+  3-minute question is only answered for the fixture.
 
 ### Recommendation
+- A plain pipeline is nowhere near the 3-minute budget at fixture size; keep the
+  planned search budget (<= 10 combos, 3-fold CV).
+- Next: pick the Kaggle car dataset (coordinate with Area E on download) and rerun the
+  same script on it before Sprint 1 work depends on the runtime.
 
 ---
 

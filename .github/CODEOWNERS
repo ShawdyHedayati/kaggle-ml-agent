@@ -13,13 +13,13 @@
 /docs/components/llm-supervisors.md             @BELLAROSE_HANDLE @ISAK_HANDLE
 
 # Area B: pydantic-graph state machine + shared contracts (Isak)
-/src/kaggle_ml_agent/agents/workflow_graph.py   @ISAK_HANDLE @KYLE_HANDLE
-/src/kaggle_ml_agent/agents/models.py           @ISAK_HANDLE @KYLE_HANDLE @ShawdyHedayati
-/docs/components/state-machine.md               @ISAK_HANDLE @KYLE_HANDLE
+/src/kaggle_ml_agent/agents/workflow_graph.py   @ISAK_HANDLE @kyle-bertrand
+/src/kaggle_ml_agent/agents/models.py           @ISAK_HANDLE @kyle-bertrand @ShawdyHedayati
+/docs/components/state-machine.md               @ISAK_HANDLE @kyle-bertrand
 
 # Area C: scikit-learn ML tools (Kyle)
-/src/kaggle_ml_agent/ml_tools/                  @KYLE_HANDLE @SPENCER_HANDLE
-/docs/components/ml-tools.md                    @KYLE_HANDLE @SPENCER_HANDLE
+/src/kaggle_ml_agent/ml_tools/                  @kyle-bertrand @SPENCER_HANDLE
+/docs/components/ml-tools.md                    @kyle-bertrand @SPENCER_HANDLE
 
 # Area D: memory, JSONL, snapshots, compaction (Spencer)
 /src/kaggle_ml_agent/memory/                    @SPENCER_HANDLE @ShawdyHedayati
