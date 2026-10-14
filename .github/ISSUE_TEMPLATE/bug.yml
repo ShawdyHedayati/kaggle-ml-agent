@@ -1,0 +1,19 @@
+name: Bug
+description: Something is broken
+labels: ["type/bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened vs. what you expected
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce (command + dataset/fixture + run_id)
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines (REMOVE any keys/tokens)
+      render: text

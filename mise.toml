@@ -1,0 +1,37 @@
+# Single entry point for every command. Always use `mise run <task>`.
+# Sponsor acceptance requires: setup, test, lint, demo.
+
+[tools]
+python = "3.12"
+uv = "latest"
+
+[tasks.setup]
+description = "Install deps, git hooks, and secrets baseline"
+run = [
+  "uv sync --all-extras",
+  "uv run pre-commit install --hook-type pre-commit --hook-type commit-msg",
+]
+
+[tasks.lint]
+description = "Ruff lint + format check + mypy"
+run = [
+  "uv run ruff check .",
+  "uv run ruff format --check .",
+  "uv run mypy",
+]
+
+[tasks.fmt]
+description = "Auto-fix lint and format"
+run = ["uv run ruff check --fix .", "uv run ruff format ."]
+
+[tasks.test]
+description = "Unit + offline integration tests (no network, no LLM)"
+run = 'uv run pytest -m "not llm" --cov=kaggle_ml_agent --cov-report=term-missing'
+
+[tasks.demo]
+description = "Offline demo run on the bundled fixture"
+run = "uv run python agent_cli.py --dataset tests/fixtures/cars_small.csv --target price --provider none --state-file artifacts/demo/scratchpad.json"
+
+[tasks.check]
+description = "Everything CI runs. Do this before opening a PR."
+depends = ["lint", "test"]

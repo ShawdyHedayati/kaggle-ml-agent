@@ -1,0 +1,49 @@
+# Runs on every commit. Install with: mise run setup
+# Update hook versions with: uv run pre-commit autoupdate
+default_install_hook_types: [pre-commit, commit-msg]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: no-commit-to-branch      # blocks local commits to main
+        args: [--branch, main]
+      - id: check-added-large-files
+        args: [--maxkb=500]
+        exclude: ^docs/sponsor/
+      - id: detect-private-key
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  - repo: https://github.com/Yelp/detect-secrets   # required by sponsor
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        args: [--baseline, .secrets.baseline]
+        exclude: ^uv\.lock$
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v3.4.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: [feat, fix, docs, refactor, test, chore, ci, perf, build]
+
+  - repo: local
+    hooks:
+      - id: block-datasets
+        name: Block raw datasets and state files (use tests/fixtures for small test data)
+        language: fail
+        entry: "Datasets / run state must not be committed:"
+        files: '\.(csv|parquet|zip|jsonl|sqlite|db|pkl|joblib)$|scratchpad\.json$|kaggle\.json$'
+        exclude: '^tests/fixtures/'

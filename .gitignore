@@ -1,0 +1,48 @@
+# --- Secrets (NEVER commit) ---
+.env
+.env.*
+!.env.example
+kaggle.json
+*.pem
+*.key
+
+# --- Data (raw datasets never go in git) ---
+data/*
+!data/.gitkeep
+*.csv
+*.parquet
+*.zip
+!tests/fixtures/*.csv
+
+# --- Run outputs / state ---
+artifacts/*
+!artifacts/.gitkeep
+scratchpad.json
+execution_memory.jsonl
+*.sqlite
+*.db
+*.joblib
+*.pkl
+
+# --- Python / tooling ---
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# --- Editors / OS ---
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- AI assistants: shared config IS committed, personal config is not ---
+.claude/settings.local.json

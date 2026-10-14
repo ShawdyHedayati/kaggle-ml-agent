@@ -1,0 +1,70 @@
+# kaggle-ml-agent
+
+Headless, supervised agentic workflow that takes a tabular Kaggle dataset through
+an explainable, reproducible scikit-learn pipeline. Deterministic Python owns the
+data, training, and metrics. The LLM plans, explains, and critiques, but can never
+fit a model, change data, or publish a result on its own.
+
+CSUSM capstone, Fall 2026. Sponsor docs live in `docs/sponsor/`.
+
+## Quickstart
+
+Prereqs: [mise](https://mise.jdx.dev) and git. mise installs the right Python and uv for you.
+
+```bash
+git clone <repo-url> && cd kaggle-ml-agent
+mise trust && mise install      # pinned Python + uv
+mise run setup                  # deps + git hooks
+cp .env.example .env            # add keys only if you use a hosted LLM
+mise run check                  # lint + tests, should be green
+mise run demo                   # offline run on the bundled fixture
+```
+
+## Commands
+
+| Command | What it does |
+| -- | -- |
+| `mise run setup` | Install dependencies and pre-commit hooks |
+| `mise run lint` | Ruff lint, format check, mypy |
+| `mise run fmt` | Auto-fix lint and formatting |
+| `mise run test` | Offline unit + integration tests with coverage |
+| `mise run demo` | Offline end-to-end demo |
+| `mise run check` | Everything CI runs. Run before every PR. |
+
+CLI directly: `uv run agent_cli.py --dataset <path|kaggle-ref> --target price --provider ollama`
+
+## Layout
+
+```
+src/kaggle_ml_agent/
+  cli.py                  CLI entry point                    (E: Shawdy)
+  agents/
+    models.py             shared typed contracts             (B: Isak)
+    workflow_graph.py     pydantic-graph state machine       (B: Isak)
+    plan_generator.py     LLM + offline planner              (A: Bellarose)
+    supervisors.py        4 supervisor gates                 (A: Bellarose)
+    llm_models.py         plan / critique schemas            (A: Bellarose)
+    prompts/              versioned prompt files             (A: Bellarose)
+    workflow_harness.py   CLI to graph glue, artifacts       (E: Shawdy)
+  ml_tools/
+    tools.py              deterministic sklearn toolbox      (C: Kyle)
+    registry.py           tool registration / extension pt   (C: Kyle)
+  memory/
+    repository.py         RunStore protocol                  (D: Spencer)
+    jsonl_memory.py       JSONL RunStore implementation      (D: Spencer)
+    node_registry.py      node serialization for snapshots   (D: Spencer)
+    compaction.py         context compaction                 (D: Spencer)
+tests/                    unit/, integration/, fixtures/
+docs/                     plan, scope, process, architecture, ADRs, spikes, component docs
+experiments/              scratch space for spikes (never imported by src/)
+```
+
+## Where to start
+
+0. [docs/onboarding.md](docs/onboarding.md): first-day setup and your first PR
+1. [docs/PLAN.md](docs/PLAN.md): plan of attack, ownership, milestones
+2. [docs/scope.md](docs/scope.md): what's Must / Should / Could, and how we pivot ([change process](docs/process/change-management.md))
+3. [CONTRIBUTING.md](CONTRIBUTING.md): branching, commits, PRs, reviews
+4. [docs/standards/documentation.md](docs/standards/documentation.md): what must be documented
+5. [docs/architecture.md](docs/architecture.md): how the pieces fit
+6. [AGENTS.md](AGENTS.md): rules for Claude / Codex working in this repo

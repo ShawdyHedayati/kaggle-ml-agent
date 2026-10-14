@@ -1,0 +1,43 @@
+# Primary owner first, backup second. Replace the *_HANDLE placeholders with real
+# GitHub usernames via PR (owners do their own line). Last matching pattern wins.
+#   A Bellarose  B Isak  C Kyle  D Spencer  E Shawdy (PM)
+# Backup rotation: B backs up A, C backs up B, D backs up C, E backs up D, A backs up E.
+
+*                                               @ShawdyHedayati @BELLAROSE_HANDLE
+
+# Area A: LLM prompts & supervisors (Bellarose)
+/src/kaggle_ml_agent/agents/supervisors.py      @BELLAROSE_HANDLE @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/plan_generator.py   @BELLAROSE_HANDLE @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/llm_models.py       @BELLAROSE_HANDLE @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/prompts/            @BELLAROSE_HANDLE @ISAK_HANDLE
+/docs/components/llm-supervisors.md             @BELLAROSE_HANDLE @ISAK_HANDLE
+
+# Area B: pydantic-graph state machine + shared contracts (Isak)
+/src/kaggle_ml_agent/agents/workflow_graph.py   @ISAK_HANDLE @KYLE_HANDLE
+/src/kaggle_ml_agent/agents/models.py           @ISAK_HANDLE @KYLE_HANDLE @ShawdyHedayati
+/docs/components/state-machine.md               @ISAK_HANDLE @KYLE_HANDLE
+
+# Area C: scikit-learn ML tools (Kyle)
+/src/kaggle_ml_agent/ml_tools/                  @KYLE_HANDLE @SPENCER_HANDLE
+/docs/components/ml-tools.md                    @KYLE_HANDLE @SPENCER_HANDLE
+
+# Area D: memory, JSONL, snapshots, compaction (Spencer)
+/src/kaggle_ml_agent/memory/                    @SPENCER_HANDLE @ShawdyHedayati
+/docs/components/memory.md                      @SPENCER_HANDLE @ShawdyHedayati
+
+# Area E: CLI, Kaggle, harness, tests, repo infra (Shawdy)
+/src/kaggle_ml_agent/cli.py                     @ShawdyHedayati @BELLAROSE_HANDLE
+/src/kaggle_ml_agent/agents/workflow_harness.py @ShawdyHedayati @BELLAROSE_HANDLE
+/tests/integration/                             @ShawdyHedayati @BELLAROSE_HANDLE
+/.github/                                       @ShawdyHedayati @BELLAROSE_HANDLE
+/docs/components/cli-harness.md                 @ShawdyHedayati @BELLAROSE_HANDLE
+
+# Shared spike doc: anyone can add their section, PM reviews
+/docs/spikes/                                   @ShawdyHedayati @BELLAROSE_HANDLE
+
+# Dependencies and plan/process (PM)
+/pyproject.toml                                 @ShawdyHedayati @ISAK_HANDLE
+/docs/PLAN.md                                   @ShawdyHedayati @BELLAROSE_HANDLE
+/docs/scope.md                                  @ShawdyHedayati @BELLAROSE_HANDLE
+/docs/process/                                  @ShawdyHedayati @BELLAROSE_HANDLE
+/docs/open-questions.md                         @ShawdyHedayati @BELLAROSE_HANDLE

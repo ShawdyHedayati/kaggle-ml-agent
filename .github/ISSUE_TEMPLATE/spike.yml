@@ -1,0 +1,23 @@
+name: Spike
+description: Timeboxed experiment to answer one question before committing to an approach
+labels: ["type/spike"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: One question. What answer would change our plan?
+    validations: { required: true }
+  - type: input
+    id: timebox
+    attributes:
+      label: Timebox (hours)
+      placeholder: "4"
+    validations: { required: true }
+  - type: textarea
+    id: done
+    attributes:
+      label: Output
+      value: |
+        - [ ] Findings doc in docs/spikes/ with a recommendation
+        - [ ] Follow-up tasks or change request opened

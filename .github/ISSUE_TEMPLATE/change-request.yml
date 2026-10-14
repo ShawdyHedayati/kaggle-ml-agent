@@ -1,0 +1,31 @@
+name: Change request
+description: Propose changing approach, scope, a contract, or a goal
+labels: ["type/change-request"]
+body:
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size (see docs/process/change-management.md)
+      options: [small, medium, large]
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What do we change?
+    validations: { required: true }
+  - type: textarea
+    id: why
+    attributes:
+      label: Why? What did we learn or hit?
+      description: Link spikes, failing runs, metrics, sponsor messages.
+    validations: { required: true }
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: Which areas, contracts, scope.md items, and requirement IDs are affected?
+    validations: { required: true }
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

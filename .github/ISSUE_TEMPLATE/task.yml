@@ -1,0 +1,30 @@
+name: Task
+description: A unit of work that maps to one branch and one PR
+labels: ["type/task"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [llm-supervisors, state-machine, ml-tools, memory, cli-harness, docs, infra]
+    validations: { required: true }
+  - type: input
+    id: req
+    attributes:
+      label: Requirement IDs
+      description: e.g. FR-009, NFR-002
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should exist when this is done?
+    validations: { required: true }
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of done
+      value: |
+        - [ ] Code + type hints
+        - [ ] Unit tests
+        - [ ] Docstrings + component doc updated
+    validations: { required: true }
