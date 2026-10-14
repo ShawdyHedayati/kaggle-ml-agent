@@ -8,7 +8,8 @@ Rules:
     * All preprocessing lives inside sklearn Pipeline/ColumnTransformer (fit on train only).
     * Every model run includes a Dummy baseline.
     * Search budget: <= 10 param combos, 3-fold CV.
-    * Register public tools with @register_tool (ml_tools/registry.py) so the graph (and later FastMCP) can find them.
+    * Register public tools with @register_tool (ml_tools/registry.py) so the graph
+      (and later FastMCP) can find them.
 """
 
 from __future__ import annotations

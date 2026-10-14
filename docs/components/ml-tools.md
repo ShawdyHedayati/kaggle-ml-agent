@@ -30,3 +30,4 @@ Where they live and what they prove.
 
 ## Changelog
 - 2026-09-29: scaffold created
+- 2026-10-14: fixed docstring line length in tools.py
