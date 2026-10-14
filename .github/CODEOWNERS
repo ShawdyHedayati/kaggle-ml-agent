@@ -6,16 +6,16 @@
 *                                               @ShawdyHedayati @BELLAROSE_HANDLE
 
 # Area A: LLM prompts & supervisors (Bellarose)
-/src/kaggle_ml_agent/agents/supervisors.py      @BELLAROSE_HANDLE @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/plan_generator.py   @BELLAROSE_HANDLE @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/llm_models.py       @BELLAROSE_HANDLE @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/prompts/            @BELLAROSE_HANDLE @ISAK_HANDLE
-/docs/components/llm-supervisors.md             @BELLAROSE_HANDLE @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/supervisors.py      @BELLAROSE_HANDLE @sakerogrejer
+/src/kaggle_ml_agent/agents/plan_generator.py   @BELLAROSE_HANDLE @sakerogrejer
+/src/kaggle_ml_agent/agents/llm_models.py       @BELLAROSE_HANDLE @sakerogrejer
+/src/kaggle_ml_agent/agents/prompts/            @BELLAROSE_HANDLE @sakerogrejer
+/docs/components/llm-supervisors.md             @BELLAROSE_HANDLE @sakerogrejer
 
 # Area B: pydantic-graph state machine + shared contracts (Isak)
-/src/kaggle_ml_agent/agents/workflow_graph.py   @ISAK_HANDLE @KYLE_HANDLE
-/src/kaggle_ml_agent/agents/models.py           @ISAK_HANDLE @KYLE_HANDLE @ShawdyHedayati
-/docs/components/state-machine.md               @ISAK_HANDLE @KYLE_HANDLE
+/src/kaggle_ml_agent/agents/workflow_graph.py   @sakerogrejer @KYLE_HANDLE
+/src/kaggle_ml_agent/agents/models.py           @sakerogrejer @KYLE_HANDLE @ShawdyHedayati
+/docs/components/state-machine.md               @sakerogrejer @KYLE_HANDLE
 
 # Area C: scikit-learn ML tools (Kyle)
 /src/kaggle_ml_agent/ml_tools/                  @KYLE_HANDLE @SPENCER_HANDLE
@@ -36,7 +36,7 @@
 /docs/spikes/                                   @ShawdyHedayati @BELLAROSE_HANDLE
 
 # Dependencies and plan/process (PM)
-/pyproject.toml                                 @ShawdyHedayati @ISAK_HANDLE
+/pyproject.toml                                 @ShawdyHedayati @sakerogrejer
 /docs/PLAN.md                                   @ShawdyHedayati @BELLAROSE_HANDLE
 /docs/scope.md                                  @ShawdyHedayati @BELLAROSE_HANDLE
 /docs/process/                                  @ShawdyHedayati @BELLAROSE_HANDLE
