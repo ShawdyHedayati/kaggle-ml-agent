@@ -35,7 +35,7 @@ PM responsibilities:
 | -- | -- | -- | -- |
 | A. LLM prompts & 4 supervisors | Bellarose | TBD | pydantic-ai, plan generation, critique gates |
 | B. pydantic-graph state machine + contracts | Isak | TBD | nodes, transitions, retries, ask_user, `models.py` |
-| C. scikit-learn ML tools | Kyle | TBD | EDA, preprocessing, fitting, CV, metrics |
+| C. scikit-learn ML tools | Kyle (@kyle-bertrand), confirmed | Spencer | EDA, preprocessing, fitting, CV, metrics |
 | D. Memory, JSONL, compaction | Spencer | TBD | event log, snapshots, resume, compaction |
 | E. CLI, Kaggle, harness, E2E tests, repo infra | Shawdy | TBD | integration lead for the code |
 
@@ -72,6 +72,7 @@ Goal: everyone can build, test, and open a PR. Roles picked. Biggest unknowns sp
 - [ ] A: can a small model (llama3.1:8b / flash) return valid structured output reliably?
 - [ ] B: hello-world pydantic-graph with 3 nodes, a retry, and a pause/resume
 - [ ] C: pick the car dataset; does a plain sklearn pipeline run under 3 min on a laptop?
+  (in progress: fixture run takes 0.4 s, full dataset not picked yet, see spike 0001)
 - [ ] D: what does a JSONL log for one fake run look like, and how many tokens is it?
 - [ ] E (Shawdy): Kaggle API download works on Windows and Mac; FastMCP hello-world
 
