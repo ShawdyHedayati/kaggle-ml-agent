@@ -20,7 +20,7 @@ import math
 from collections.abc import Mapping, Sized
 from pathlib import Path
 
-from .llm_models import ExecutionPlan
+from .llm_models import NEEDS_SCALING, ExecutionPlan
 from .models import Decision, RunConfig, SupervisorReview, TaskType
 from .plan_generator import ProfileInput
 
@@ -144,9 +144,7 @@ def review_plan(
             recommendations.append(f"Trim the {candidate.estimator} param_grid")
 
     # FR-010. The reason is only worth recording if it matches the decision.
-    scaling_needed = any(
-        c.estimator in {"Ridge", "Lasso", "LogisticRegression"} for c in plan.candidates
-    )
+    scaling_needed = any(c.estimator in NEEDS_SCALING for c in plan.candidates)
     if scaling_needed and not plan.preprocessing.apply_scaling:
         evidence.append("Plan includes a coefficient-based estimator but apply_scaling is False")
         recommendations.append("Scale the numeric features or drop that estimator")

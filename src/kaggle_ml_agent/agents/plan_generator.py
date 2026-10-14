@@ -12,6 +12,7 @@ from __future__ import annotations
 from pydantic import BaseModel
 
 from .llm_models import (
+    NEEDS_SCALING,
     Baseline,
     CandidateModel,
     CVPlan,
@@ -38,11 +39,6 @@ class ProfileInput(BaseModel):
     n_rows: int
     minority_class_fraction: float | None = None
     has_missing_values: bool = False
-
-
-# Linear models need scaling, trees don't. Listed out so scaling_reason
-# is actually true.
-_NEEDS_SCALING = {"Ridge", "Lasso", "LogisticRegression"}
 
 
 def _candidates_for(task: TaskType) -> list[CandidateModel]:
@@ -89,7 +85,7 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
 
     # Scale if any candidate needs it. Doesn't hurt the trees and keeps
     # preprocessing the same for every candidate, so the comparison is fair.
-    needs_scaling = any(c.estimator in _NEEDS_SCALING for c in candidates)
+    needs_scaling = any(c.estimator in NEEDS_SCALING for c in candidates)
     if needs_scaling:
         scaling_reason = "At least one candidate is distance or coefficient based"
     else:

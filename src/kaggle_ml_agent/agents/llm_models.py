@@ -26,6 +26,10 @@ Estimator = Literal[
     "LogisticRegression",
 ]
 
+# Linear models need scaling, trees don't. Listed out so scaling_reason
+# is actually true.
+NEEDS_SCALING: frozenset[Estimator] = frozenset({"Ridge", "Lasso", "LogisticRegression"})
+
 Baseline = Literal["DummyRegressor", "DummyClassifier"]
 
 CVStrategy = Literal["KFold", "StratifiedKFold", "GroupKFold"]
