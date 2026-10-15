@@ -30,7 +30,9 @@ car dataset (spike 0001), and Sprint 1 work should not wait on contract reviews.
    "Pydantic models for every boundary" rule and gives up validation.
 
 ## Decision
-Option 2. Result models live in `ml_tools/schemas.py`. `DatasetProfile` uses the same
+Option 2. Result models live in `ml_tools/schemas.py`. That includes the fitting
+results (`SplitSummary`, `FitResult`, `EvaluationReport`); `PreprocessingConfig`
+uses the same option names as Area A's `PreprocessingPlan`. `DatasetProfile` uses the same
 field names as Area A's `ProfileInput` so the swap is a one-line import change. Once
 the Sprint 1 tools are merged and the fields stop changing, Area C proposes moving
 the models that cross area lines (at least `DatasetProfile` and `TaskInference`) into
