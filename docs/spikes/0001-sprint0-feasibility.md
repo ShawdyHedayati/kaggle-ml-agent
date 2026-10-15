@@ -76,23 +76,59 @@ headings below. Real results only: commands run, versions, numbers, what broke.
 - What was needed to make snapshot save/restore work (node serialization)?
 
 ### What we tried
-- Wrote a standalone script with a standard library that writes a fake run containing 8 events that allots one JSON object per line.
-- Each event uses the same schema:('run_id', 'ts', 'stage', 'kind', 'payload'.)
-
+- `experiments/1D-fake-jsonl-run.py`: a standard-library script that writes a fake run
+  of 8 events to `execution_memory.jsonl`, one JSON object per line. Each event has the
+  same fields as `Event` in `agents/models.py`: `schema_version`, `run_id`, `ts`,
+  `stage`, `kind`, `payload`.
+- Every stage from `ingest` to `persist` once, one model, plan and result accepted first try, no retries. Payload values are made up.
+- Tokens estimated as characters ÷ 4, the rule of thumb from OpenAI's token docs
+  (https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens).
+  No tokenizer library was used.
 
 ### Results
- - Example of single output:
-{"run_id":"spike-run-001","ts":"2026-10-14T23:23:17.032380Z","stage":"ingest","kind":"transition","payload":{"to":"profile","rows":500,"cols":9}}
+ - Example event:
 
-- 8 Events
-- 1195 Characters
-- ~300 Estimated tokens
-- ~35-40 Tokens per event
+```json
+{"schema_version":"0.1","run_id":"test-run-001","ts":"2026-10-15T05:42:56.965408Z","stage":"ingest","kind":"transition","payload":{"to":"profile","rows":500,"cols":9}}
+```
+
+| Measure | Value |
+| -- | -- |
+| Events | 8 |
+| Characters | 1,371 |
+| Estimated tokens | 342 |
+| Tokens per event | 42 |
+
+- About three-quarters of each line is fixed overhead (field names, `run_id`,
+  timestamp, punctuation) that repeats on every event, so log size grows mainly with
+  the number of events.
+
+**Realistic run estimate (assumptions, not measured):**
+
+| Per iteration | Events | Assumption |
+| -- | -- | -- |
+| Stage transitions | ~6 | plan → review_plan → prepare_and_search → evaluate → review_result |
+| Supervisor reviews | ~3 | plan, pre-execution, outcome gates; ~100 tokens each (evidence lists) |
+| Tool calls | ~3 | 3 candidate models in `search_and_fit` |
+| CV fold metrics | ~15 | 3 models × 5 folds, if each fold is logged |
+| Retries / warnings | ~2 | |
+| **Total** | **~29** | ~1,400 tokens per iteration |
+
+- Setup (ingest, profile, frame_task) + persist: ~8 events, ~340 tokens.
+- 3 iterations (default `max_iterations`): ~95 events, ~4,600 tokens.
+- 10 iterations (the max): ~300 events, ~14,500 tokens. Crosses 8k around iteration 6.
+
 ### Recommendation
-- JSONL is fine for size: each run being aronud 300 tokens is far below the line of 8k in terms of compaction. By not having LLM prompts we shouldn't need to worry about token budget issues.
+- The log is fed to the LLM supervisors, so size matters. A minimal run is ~350
+  tokens, a realistic 3-iteration run ~4,600, and a 10-iteration run would pass 8k,
+  so compaction is needed for longer runs.
 
-- Pydantic doesn't have built in data persistance, next step will be to create a node registry in order to allow for snapshots to be made of python objects to be translated into JSON
+- Pydantic models (like `WorkflowState`) already serialize with `model_dump_json` / `model_validate_json`. The gap is pydantic-graph nodes, which are dataclasses and
+  can't be JSON-encoded directly. I was recommended to observe Isak's `experiments/1B-pydantic-graph-hello.py` which solves this by saving the node id + `asdict(node)` and rebuilding from a `NODES` dict, and to read that before building `node_registry.py`.
 
+- Next: extend `experiments/1D-fake-jsonl-run.py` to generate a multi-iteration run
+  (revise loop, CV fold events, supervisor reviews with evidence lists) and replace
+  the estimate above with measured numbers.
 ---
 
 ## Area E: Kaggle download and FastMCP (Shawdy)
