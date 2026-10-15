@@ -47,7 +47,9 @@ src/kaggle_ml_agent/
     prompts/              versioned prompt files             (A: Bellarose)
     workflow_harness.py   CLI to graph glue, artifacts       (E: Shawdy)
   ml_tools/
-    tools.py              deterministic sklearn toolbox      (C: Kyle)
+    eda.py                load, coerce, profile (EDA)        (C: Kyle)
+    framing.py            regression vs classification       (C: Kyle)
+    schemas.py            typed tool results                 (C: Kyle)
     registry.py           tool registration / extension pt   (C: Kyle)
   memory/
     repository.py         RunStore protocol                  (D: Spencer)
