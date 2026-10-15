@@ -34,6 +34,9 @@ It does **not**:
 Which contracts from `agents/models.py` it consumes and produces.
 
 ## Behavior
+
+Spike graph (4 nodes) from experiments/1B-pydantic-graph-hello.py. The real 10-node graph replaces this once build_graph exists.
+
 ```mermaid
 stateDiagram-v2
   state decision <<choice>>
@@ -50,10 +53,15 @@ stateDiagram-v2
   decision_2 --> [*]: accepted / rejected
 ```
 ## Failure modes
-GraphTaskRequest/override_next are nternal APIs which could break on upgrade.
+
+- TBD as nodes are built.
+
 ## Configuration
 - pydantic-graph version (2.56.0) is required
 ## Known limitations
 
+GraphTaskRequest/override_next are internal APIs which could break on upgrade.
+
 ## Changelog
 - 2026-09-29: scaffold created
+- 2026-10-14: purpose, requirements, planned interface, and spike diagram added
