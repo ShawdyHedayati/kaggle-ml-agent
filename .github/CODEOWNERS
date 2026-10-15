@@ -3,14 +3,14 @@
 #   A Bellarose  B Isak  C Kyle  D Spencer  E Shawdy (PM)
 # Backup rotation: B backs up A, C backs up B, D backs up C, E backs up D, A backs up E.
 
-*                                               @ShawdyHedayati @BELLAROSE_HANDLE
+*                                               @ShawdyHedayati @BellaroseJardin
 
 # Area A: LLM prompts & supervisors (Bellarose)
-/src/kaggle_ml_agent/agents/supervisors.py      @BELLAROSE_HANDLE @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/plan_generator.py   @BELLAROSE_HANDLE @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/llm_models.py       @BELLAROSE_HANDLE @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/prompts/            @BELLAROSE_HANDLE @ISAK_HANDLE
-/docs/components/llm-supervisors.md             @BELLAROSE_HANDLE @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/supervisors.py      @BellaroseJardin @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/plan_generator.py   @BellaroseJardin @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/llm_models.py       @BellaroseJardin @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/prompts/            @BellaroseJardin @ISAK_HANDLE
+/docs/components/llm-supervisors.md             @BellaroseJardin @ISAK_HANDLE
 
 # Area B: pydantic-graph state machine + shared contracts (Isak)
 /src/kaggle_ml_agent/agents/workflow_graph.py   @ISAK_HANDLE @kyle-bertrand
@@ -26,18 +26,18 @@
 /docs/components/memory.md                      @SPENCER_HANDLE @ShawdyHedayati
 
 # Area E: CLI, Kaggle, harness, tests, repo infra (Shawdy)
-/src/kaggle_ml_agent/cli.py                     @ShawdyHedayati @BELLAROSE_HANDLE
-/src/kaggle_ml_agent/agents/workflow_harness.py @ShawdyHedayati @BELLAROSE_HANDLE
-/tests/integration/                             @ShawdyHedayati @BELLAROSE_HANDLE
-/.github/                                       @ShawdyHedayati @BELLAROSE_HANDLE
-/docs/components/cli-harness.md                 @ShawdyHedayati @BELLAROSE_HANDLE
+/src/kaggle_ml_agent/cli.py                     @ShawdyHedayati @BellaroseJardin
+/src/kaggle_ml_agent/agents/workflow_harness.py @ShawdyHedayati @BellaroseJardin
+/tests/integration/                             @ShawdyHedayati @BellaroseJardin
+/.github/                                       @ShawdyHedayati @BellaroseJardin
+/docs/components/cli-harness.md                 @ShawdyHedayati @BellaroseJardin
 
 # Shared spike doc: anyone can add their section, PM reviews
-/docs/spikes/                                   @ShawdyHedayati @BELLAROSE_HANDLE
+/docs/spikes/                                   @ShawdyHedayati @BellaroseJardin
 
 # Dependencies and plan/process (PM)
 /pyproject.toml                                 @ShawdyHedayati @ISAK_HANDLE
-/docs/PLAN.md                                   @ShawdyHedayati @BELLAROSE_HANDLE
-/docs/scope.md                                  @ShawdyHedayati @BELLAROSE_HANDLE
-/docs/process/                                  @ShawdyHedayati @BELLAROSE_HANDLE
-/docs/open-questions.md                         @ShawdyHedayati @BELLAROSE_HANDLE
+/docs/PLAN.md                                   @ShawdyHedayati @BellaroseJardin
+/docs/scope.md                                  @ShawdyHedayati @BellaroseJardin
+/docs/process/                                  @ShawdyHedayati @BellaroseJardin
+/docs/open-questions.md                         @ShawdyHedayati @BellaroseJardin
