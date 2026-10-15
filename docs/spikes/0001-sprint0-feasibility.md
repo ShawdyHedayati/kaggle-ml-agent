@@ -28,16 +28,16 @@ headings below. Real results only: commands run, versions, numbers, what broke.
 - 3-node graph with a retry and pause/resume: does it work and how is state passed?
 
 ### What we tried
-    Generating the simple graph workflow so that the agent can pause and resume, then the user can respond to the agent to answer questions like what data to analyze etc.
-    This exeperement is recorded in 1B-pydantic-graph-hello.py
+- Generating the simple graph workflow so that the agent can pause and resume, then the user can respond to the agent to answer questions like what data to analyze etc.
+- This experiment is recorded in 1B-pydantic-graph-hello.py
 
 ### Results
-    A 4-node graph with routing driven by return type hints.
-    The retry is bounded by a counter on the state.
-    Pause/resume works across processes using a manual JSON snapshot of the state plus the next node’s name and data.
+- A 4-node graph with routing driven by return type hints.
+- The retry is bounded by a counter on the state.
+- Pause/resume works across processes using a manual JSON snapshot of the state plus the next node’s name and data.
 
 ### Recommendation
-    Use WorkflowState as the graph state. Make every node a dataclass with JSON-friendly fields so Spencer’s node_registry can restore it from a name plus a dict. Use graph.iter() in the harness so you can snapshot after every step, and put separate retry counters in models.py
+- Use WorkflowState as the graph state. Make every node a dataclass with JSON-friendly fields so Spencer’s node_registry can restore it from a name plus a dict. Use graph.iter() in the harness so you can snapshot after every step, and put separate retry counters in models.py
 
 ---
 

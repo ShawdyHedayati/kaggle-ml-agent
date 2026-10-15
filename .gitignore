@@ -23,6 +23,7 @@ execution_memory.jsonl
 *.db
 *.joblib
 *.pkl
+spike_snapshot.json
 
 # --- Python / tooling ---
 __pycache__/

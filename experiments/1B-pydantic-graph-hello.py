@@ -6,6 +6,7 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+# PYDANTIC VERSION  (2.56.0)
 from pydantic import BaseModel, Field
 from pydantic_graph import BaseNode, End, GraphBuilder, GraphRunContext
 from pydantic_graph.graph_builder import GraphTaskRequest
