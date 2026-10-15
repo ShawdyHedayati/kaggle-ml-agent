@@ -50,11 +50,102 @@ headings below. Real results only: commands run, versions, numbers, what broke.
 ### Questions
 - Which car dataset? Does a plain sklearn pipeline finish under 3 minutes on a laptop?
 
+### Dataset
+The approved dataset is `all_ultimate_cars.csv`, the "Ultimate Cars" file from the
+course model-fitting homework. It is not committed; each person keeps a copy at
+`data/all_ultimate_cars.csv`.
+
+| Property | Value |
+| -- | -- |
+| Source | Course homework file (Kaggle source URL: not recorded yet) |
+| SHA-256 | `bed0763aeebba6850e2c07e1ae6f2d8c7ccb87f1aaf4698d5aba48f29fd09de7` |
+| Size | 118 KB, 1306 rows, 14 columns |
+| Target | `Avg_Cost` (regression) |
+| Numeric | `Torque_Nm, min_seats, max_seats, Max_KmH, kwh, HorsePower, cc, 0_100_KmH_in_S` |
+| Categorical | `Make` (31), `Fuel` (7), `Engine` (368), `Country` (3) |
+| Identifier | `Model` (1194 unique in 1306 rows), dropped |
+
+Data quality findings that the ML tools must handle:
+- The file starts with a UTF-8 BOM. Read it with `encoding="utf-8-sig"` or the first
+  column is named `﻿Make`.
+- `Avg_Cost` is a string like `$161000`. It parses to a number after stripping `$`,
+  `,` and whitespace. One row has no target and is dropped.
+- The target is heavily skewed: median 42,500, max 18,000,000, skew 17.25
+  (1.60 after `log1p`).
+- Missing values: `kwh` 1193 (not applicable for non-electric cars), `cc` 122,
+  `HorsePower` 33, `0_100_KmH_in_S` 7, `Torque_Nm` 1. No duplicate rows.
+- `Engine` is free text with 368 levels. One-hot encoding it works but is wide.
+
 ### What we tried
+- Script: [`experiments/8-area-c-pipeline-timing.py`](../../experiments/8-area-c-pipeline-timing.py).
+  Rerun with:
+  ```bash
+  uv run python experiments/8-area-c-pipeline-timing.py
+  uv run python experiments/8-area-c-pipeline-timing.py --dataset data/all_ultimate_cars.csv \
+      --target Avg_Cost --drop Model [--log-target]
+  ```
+- Pipeline: `ColumnTransformer` (numeric: median impute + `StandardScaler`;
+  categorical: most-frequent impute + `OneHotEncoder(handle_unknown="ignore")`),
+  80/20 `train_test_split(random_state=42)`, 3-fold shuffled `KFold(random_state=42)`
+  on train, then fit and score on test.
+- Models: `DummyRegressor`, `Ridge()`, `RandomForestRegressor(n_estimators=200, random_state=42)`.
+  Then a worst-case search: `GridSearchCV` over 10 random forest combos x 3 folds on
+  the full preprocessing + estimator pipeline.
+- `--log-target` wraps the pipeline in `TransformedTargetRegressor(log1p, expm1)`, so
+  it fits on `log1p(y)` but predicts and scores in dollars.
+- Environment: Python 3.12.15 (mise pin), scikit-learn 1.9.1, pandas 3.0.6,
+  macOS arm64 laptop.
 
 ### Results
+Runtime, car dataset:
+
+| Step | Wall time |
+| -- | -- |
+| Load + parse | 0.01 s |
+| Dummy + Ridge + random forest (CV + fit + predict) | 1.04 s |
+| `GridSearchCV`, 10 combos x 3 folds | 4.47 s |
+| Whole script (`time -p`) | 6.62 s |
+
+Car dataset, raw target (`Avg_Cost` in dollars):
+
+| Model | CV MAE | CV R² (mean ± std) | Test MAE | Test RMSE | Test R² |
+| -- | -- | -- | -- | -- | -- |
+| Dummy (mean) | 174,479 | -0.000 ± 0.000 | 118,274 | 224,586 | -0.068 |
+| Ridge | 118,343 | 0.569 ± 0.053 | 81,774 | 211,750 | 0.051 |
+| Random forest | 63,703 | 0.519 ± 0.112 | 43,047 | 329,852 | -1.303 |
+
+Car dataset, `--log-target` (scored in dollars):
+
+| Model | CV MAE | CV R² (mean ± std) | Test MAE | Test RMSE | Test R² |
+| -- | -- | -- | -- | -- | -- |
+| Dummy (mean) | 117,551 | -0.019 ± 0.008 | 59,524 | 220,520 | -0.030 |
+| Ridge | 66,184 | 0.125 ± 0.515 | 24,678 | 108,494 | 0.751 |
+| Random forest | 61,940 | 0.539 ± 0.127 | 27,674 | 187,657 | 0.254 |
+
+Fixture (`tests/fixtures/cars_small.csv`, 60 rows, target `price`): all three models
+in 0.50 s, grid search in 2.54 s. Ridge test R² 0.895, random forest 0.607,
+Dummy -1.118.
+
+What the numbers show:
+- Runtime is not a risk. The full search budget runs in under 5 s on the car dataset.
+- A few extreme prices dominate RMSE and R². The test set's top prices are
+  3,000,000, 1,100,000, 1,100,000 and 545,000. Without the top 5 test rows, the
+  log-target random forest scores R² 0.924 (MAE 8,794).
+- Fitting on `log1p(Avg_Cost)` moved Ridge test R² from 0.051 to 0.751 with no other
+  change.
+- CV R² varies a lot between folds (Ridge ±0.515 with the log target), because a
+  fold's score depends on which expensive cars land in it. One 80/20 split is not
+  enough to rank models on this dataset; report fold spread with every score.
 
 ### Recommendation
+- Use `all_ultimate_cars.csv` as the car dataset, target `Avg_Cost`, drop `Model`.
+- Keep the planned search budget (<= 10 combos, 3-fold CV). Runtime has a lot of headroom.
+- `profile_dataset` should detect currency strings and the BOM, flag identifier-like
+  columns (`Model`), and flag target skew. These are Sprint 1 Area C work (issue #9).
+- Log-transforming the target is the clearest path to the sponsor's R² improvement
+  milestone. It is listed under Could in `docs/scope.md` (Sprint 3 in `PLAN.md`), so
+  it is not part of Sprint 1. Raise at sprint review whether to move it up.
+- Open: record the Kaggle source URL and license for the manifest (FR-002, with Area E).
 
 ---
 
