@@ -1,7 +1,7 @@
 """The four supervisor gates.
 
 Owner: Area A (Bellarose).
-Requirements: FR-6.1, FR-008, FR-016.
+Requirements: FR-6.1, FR-008, FR-014, FR-016.
 
 Gates (each returns models.SupervisorReview):
     1. plan: validates plan structure.
@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import csv
 import math
-from collections.abc import Mapping, Sized
+from collections.abc import Mapping, Sequence, Sized
 from pathlib import Path
+
+from pydantic import BaseModel, Field
 
 from .llm_models import NEEDS_SCALING, ExecutionPlan
 from .models import Decision, RunConfig, SupervisorReview, TaskType
@@ -286,4 +288,191 @@ def review_pre_execution(
     )
 
 
-# TODO(area-a): review_outcome lands in Sprint 2, review_final in Sprint 3.
+class MetricInput(BaseModel):
+    """One test-set metric. `value` is None only when there's a reason (FR-014)."""
+
+    name: str
+    value: float | None
+    unavailable_reason: str | None = None
+
+
+class CVScoreInput(BaseModel):
+    """One metric across CV folds."""
+
+    mean: float
+    std: float
+    folds: list[float] = Field(default_factory=list)
+
+
+class EvaluationInput(BaseModel):
+    """What the outcome gate reads for one fitted model.
+
+    Stand-in for Area C's `EvaluationReport`. The field names are the same, so
+    `EvaluationInput.model_validate(report.model_dump())` works without renaming.
+    """
+
+    estimator: str
+    task_type: TaskType
+    n_test: int
+    metrics: list[MetricInput]
+    cv_scores: dict[str, CVScoreInput] = Field(default_factory=dict)
+
+    def value(self: EvaluationInput, name: str) -> float | None:
+        """Return a metric's value by name.
+
+        Args:
+            name: Metric name, for example `r2` or `balanced_accuracy`.
+
+        Returns:
+            The value, or None if the metric is missing or unavailable.
+        """
+        return next((m.value for m in self.metrics if m.name == name), None)
+
+
+# FR-5.1 asks for MAE, RMSE and R2 on regression and accuracy and F1 on
+# classification. I added balanced_accuracy since that's what I compare on.
+REQUIRED_METRICS: dict[TaskType, tuple[str, ...]] = {
+    TaskType.REGRESSION: ("mae", "rmse", "r2"),
+    TaskType.CLASSIFICATION: ("accuracy", "balanced_accuracy", "f1_macro"),
+}
+
+# Ours, not from the requirements. R2 because FR-6.1 already names it. Balanced
+# accuracy because plain accuracy lets a DummyClassifier look fine on an 11%
+# class, which is the same problem the plan gate catches.
+COMPARE_METRIC: dict[TaskType, str] = {
+    TaskType.REGRESSION: "r2",
+    TaskType.CLASSIFICATION: "balanced_accuracy",
+}
+
+
+def _metric_problems(report: EvaluationInput) -> list[str]:
+    """Return what's missing or silently blank in one report's metrics."""
+    problems: list[str] = []
+    names = {m.name for m in report.metrics}
+    for name in REQUIRED_METRICS[report.task_type]:
+        if name not in names:
+            problems.append(f"{report.estimator} has no {name} on the test set")
+    # FR-014. A blank metric is fine if it says why. Without a reason it looks like a bug.
+    for m in report.metrics:
+        if m.value is None and not m.unavailable_reason:
+            problems.append(f"{report.estimator} {m.name} is blank with no reason")
+    return problems
+
+
+def _best(
+    candidates: Sequence[EvaluationInput], metric: str
+) -> tuple[EvaluationInput, float] | None:
+    """Pick the candidate with the highest compare metric, skipping blanks."""
+    scored = [(c, v) for c in candidates if (v := c.value(metric)) is not None]
+    if not scored:
+        return None
+    return max(scored, key=lambda pair: pair[1])
+
+
+def review_outcome(
+    candidates: Sequence[EvaluationInput],
+    baseline: EvaluationInput,
+    plan: ExecutionPlan,
+    config: RunConfig,
+    iteration: int = 0,
+    errors: Sequence[str] = (),
+) -> SupervisorReview:
+    """FR-6.1 gate 3. Runs after evaluate, before anything is reported.
+
+    Checks that every planned model got evaluated, the metrics are all
+    there, the best candidate beats its own baseline, and on regression that the
+    best R2 isn't below 0. `errors` is any step error the graph caught, and each
+    one asks for a retry.
+
+    Problems give REVISE until config.max_iterations is used up, then REJECT,
+    the same as the plan gate.
+    """
+    evidence: list[str] = []
+    recommendations: list[str] = []
+    task = plan.framing.task_type
+
+    for error in errors:
+        evidence.append(f"Step error: {error}")
+        recommendations.append("Retry the failed step")
+
+    # A report for the wrong task means the metrics below aren't comparable.
+    for report in (baseline, *candidates):
+        if report.task_type is not task:
+            evidence.append(
+                f"{report.estimator} was evaluated as {report.task_type.value} "
+                f"but the plan is {task.value}"
+            )
+            recommendations.append("Re-run evaluate with the planned task type")
+
+    if baseline.estimator != plan.baseline:
+        evidence.append(f"Baseline is {baseline.estimator} but the plan says {plan.baseline}")
+        recommendations.append(f"Evaluate {plan.baseline} as the baseline")
+
+    # Only planned models count. Anything extra didn't come from the plan.
+    planned = {c.estimator for c in plan.candidates}
+    evaluated = {c.estimator for c in candidates}
+    for missing in sorted(planned - evaluated):
+        evidence.append(f"{missing} was planned but has no evaluation")
+        recommendations.append(f"Fit and evaluate {missing}")
+    for extra in sorted(evaluated - planned):
+        evidence.append(f"{extra} was evaluated but isn't in the plan")
+        recommendations.append(f"Drop {extra} or revise the plan to include it")
+
+    for report in (baseline, *candidates):
+        for problem in _metric_problems(report):
+            evidence.append(problem)
+            recommendations.append(f"Re-run evaluate for {report.estimator}")
+
+    metric = COMPARE_METRIC[task]
+    best = _best(candidates, metric)
+    base_score = baseline.value(metric)
+
+    if best is None:
+        evidence.append(f"No candidate has a {metric} to compare")
+        recommendations.append("Re-run evaluate on the candidates")
+    else:
+        model, score = best
+        if base_score is None:
+            evidence.append(f"Baseline {baseline.estimator} has no {metric} to compare")
+            recommendations.append("Re-run evaluate on the baseline")
+        elif score <= base_score:
+            evidence.append(
+                f"Best candidate {model.estimator} {metric} {score:.3f} doesn't beat "
+                f"{baseline.estimator} at {base_score:.3f}"
+            )
+            recommendations.append("Revise the candidates or preprocessing")
+        # FR-6.1 names this one directly. Below 0 is worse than predicting the mean.
+        if task is TaskType.REGRESSION and score < 0:
+            evidence.append(f"Best candidate {model.estimator} has test r2 {score:.3f}, below 0")
+            recommendations.append("Revise the candidates or preprocessing")
+
+    if not evidence and best is not None and base_score is not None:
+        model, score = best
+        return SupervisorReview(
+            gate="outcome",
+            decision=Decision.ACCEPT,
+            evidence=[
+                f"{len(candidates)} candidates evaluated on {model.n_test} test rows",
+                f"Best is {model.estimator} at {metric} {score:.3f}, "
+                f"baseline {baseline.estimator} at {base_score:.3f}",
+            ],
+        )
+
+    if iteration >= config.max_iterations:
+        evidence.append(f"Revision budget spent ({iteration} of {config.max_iterations})")
+        return SupervisorReview(
+            gate="outcome",
+            decision=Decision.REJECT,
+            evidence=evidence,
+            recommendations=recommendations,
+        )
+
+    return SupervisorReview(
+        gate="outcome",
+        decision=Decision.REVISE,
+        evidence=evidence,
+        recommendations=recommendations,
+    )
+
+
+# TODO(area-a): review_final lands in Sprint 3.

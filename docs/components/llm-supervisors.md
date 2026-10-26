@@ -1,8 +1,8 @@
 # LLM Prompts & Supervisors
 
 - Owner: Area A (Bellarose)
-- Status: Partial. Offline planner, plan gate, and pre-execution gate are implemented.
-  The live LLM planner, outcome gate, and final-answer gate are not implemented.
+- Status: Partial. Offline planner, plan gate, pre-execution gate, and outcome gate are
+  implemented. The live LLM planner and final-answer gate are not implemented.
 - Requirements: FR-2.1, FR-2.2, FR-005, FR-006, FR-007, FR-008, FR-010, FR-011, FR-012,
   FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008
 
@@ -20,10 +20,14 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError`. |
 | `review_plan` | `(plan, profile, config, iteration=0) -> SupervisorReview` | Plan gate (FR-008). |
 | `review_pre_execution` | `(dataset_path, plan) -> SupervisorReview` | Pre-execution gate. Reads the CSV header only. |
+| `EvaluationInput` | pydantic model (`agents/supervisors.py`) | Stand-in for Area C's `EvaluationReport`, same field names. Holds `MetricInput` and `CVScoreInput`. |
+| `review_outcome` | `(candidates, baseline, plan, config, iteration=0, errors=()) -> SupervisorReview` | Outcome gate (FR-6.1 gate 3). |
 | `GATES` | `tuple[str, ...]` | `plan`, `pre_execution`, `outcome`, `final_answer`. |
 
 ## Inputs and outputs
-- Consumes `RunConfig`, `TaskType` from `agents/models.py`, and `ProfileInput`.
+- Consumes `RunConfig`, `TaskType` from `agents/models.py`, `ProfileInput`, and
+  `EvaluationInput`. Area C's `EvaluationReport` converts with
+  `EvaluationInput.model_validate(report.model_dump())`.
 - Produces `ExecutionPlan` (local to this area) and `SupervisorReview` with a `Decision`.
 
 ## Behavior
@@ -74,18 +78,42 @@ Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidenc
 - Excluded columns not in the file, or the target listed as excluded: `REVISE`.
 - Otherwise `ACCEPT`.
 
+### Outcome gate (`review_outcome`)
+Runs after `evaluate`, before anything is reported. Deterministic checks, all
+collected before a verdict:
+1. Any step error passed in `errors` asks for a retry (FR-6.1).
+2. Every report (baseline and candidates) is for the plan's task type.
+3. The baseline is the one the plan named.
+4. Every planned candidate has an evaluation, and nothing was evaluated that the plan
+   didn't ask for.
+5. Each report has the required test metrics: `mae`, `rmse`, `r2` for regression;
+   `accuracy`, `balanced_accuracy`, `f1_macro` for classification. A metric with no
+   value needs an `unavailable_reason` (FR-014).
+6. The best candidate beats the baseline on the compare metric: `r2` for regression,
+   `balanced_accuracy` for classification. A tie counts as not beating it.
+7. Regression only: the best candidate's test `r2` is not below 0 (FR-6.1).
+
+The compare metrics are a team choice. Balanced accuracy is used because plain
+accuracy lets a majority-class dummy look good on an imbalanced target.
+
+No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
+spent, the same as the plan gate.
+
 ## Failure modes
 | Situation | What the caller sees |
 | -- | -- |
 | Plan violates the schema | `pydantic.ValidationError` from `ExecutionPlan` |
 | Plan fails a gate check | `SupervisorReview` with `REVISE` or `REJECT` and evidence |
+| Results fail the outcome gate | `SupervisorReview` with `REVISE` or `REJECT` and evidence |
 | Live provider requested | `NotImplementedError` from `generate_plan` |
 
 ## Configuration
 - `RunConfig.provider`: only `"none"` works.
 - `RunConfig.seed`: copied into the plan and checked by the plan gate.
-- `RunConfig.max_iterations`: revision budget for the plan gate.
+- `RunConfig.max_iterations`: revision budget for the plan gate and the outcome gate.
 - `IMBALANCE_THRESHOLD` in `supervisors.py`: 0.20. Team choice, not from the requirements.
+- `REQUIRED_METRICS` and `COMPARE_METRIC` in `supervisors.py`: what the outcome gate
+  requires and compares on, per task type.
 
 ## Tests
 All offline. Shared fixtures are in `tests/unit/conftest.py`.
@@ -93,13 +121,19 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   rejection of an unknown estimator, a fold count of 7, and a search budget of 50.
 - `tests/unit/test_supervisors.py`: each plan-gate check (including estimator vs. task in
   both directions) and the pre-execution gate cases, including a CSV with a BOM.
+- `tests/unit/test_outcome_gate.py`: each outcome-gate check, the revision budget, and a
+  report shaped like Area C's `EvaluationReport`.
 
 ## Known limitations
 - Live LLM planning (pydantic-ai) and retry backoff are not implemented.
-- `outcome` and `final_answer` gates are not implemented.
+- The `final_answer` gate is not implemented.
+- The outcome gate does not flag overfitting yet. The gap that counts is an open
+  question for the sponsor, the same as `IMBALANCE_THRESHOLD`.
+- The outcome gate isn't wired into the graph yet. That's Area B's `review_result` node.
 - `ProfileInput` is provisional until Area C's dataset profile lands.
 
 ## Changelog
 - 2026-09-29: scaffold created
 - 2026-10-14: offline planner, plan schema, plan gate, and pre-execution gate
 - 2026-10-14: plan gate checks estimator vs. task; pre-execution gate handles a BOM
+- 2026-10-25: outcome gate and `EvaluationInput`
