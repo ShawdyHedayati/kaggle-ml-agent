@@ -50,7 +50,8 @@ Not implemented (Sprint 3): `compaction.estimate_tokens(events) -> int` (chars Ã
   `load_snapshot`.
 - `Event` has no sequence number. The store owns `seq`: it writes it into each JSONL
   line next to the event fields and returns it beside the event on read, so
-  `agents/models.py` is unchanged.
+  `agents/models.py` is unchanged. See
+  [ADR 0004](../adr/0004-store-assigned-event-seq.md).
 
 ## Behavior
 On disk, each run is one folder:
@@ -115,3 +116,4 @@ On disk, each run is one folder:
 - 2026-10-14: Purpose Summary and Requirements Added
 - 2026-10-14: Updated Purpose, Requirements, and added planned Public interface
 - 2026-10-25: implemented `JsonlRunStore`; documented interface, behavior, failure modes, and tests
+- 2026-10-26: added ADR 0004 (store-assigned `seq`) and a store demo script in `experiments/`
