@@ -1,6 +1,6 @@
 """Demo: write a run with JsonlRunStore, "crash", reopen it, and resume from disk.
 
-Run with `uv run python experiments/TBD-area-d-store-demo.py`. Output goes to
+Run with `uv run python experiments/16-area-d-store-demo.py`. Output goes to
 `artifacts/demo/<run_id>/` (gitignored).
 """
 
