@@ -14,7 +14,7 @@ It does not:
 - contain ML logic
 - decide graph routing or which node runs next
 - call the LLM or make decisions about the run
-- log secrets or API keys
+- redact secrets (callers keep keys out of event payloads, NFR-006)
 
 ## Files
 - `memory/repository.py`: `RunStore` protocol
