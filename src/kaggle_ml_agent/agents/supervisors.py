@@ -24,14 +24,12 @@ from pydantic import BaseModel, Field
 
 from .llm_models import NEEDS_SCALING, ExecutionPlan
 from .models import Decision, RunConfig, SupervisorReview, TaskType
-from .plan_generator import ProfileInput
+
+# Kept importable from here since the plan gate uses it.
+from .plan_generator import IMBALANCE_THRESHOLD as IMBALANCE_THRESHOLD
+from .plan_generator import ProfileInput, is_imbalanced
 
 GATES: tuple[str, ...] = ("plan", "pre_execution", "outcome", "final_answer")
-
-# Ours, not from the requirements. Below this the fold scores stop meaning
-# anything without stratification. Worth asking Tommy whether it should just be
-# "any class split that isn't roughly even".
-IMBALANCE_THRESHOLD = 0.20
 
 _STRATIFIED = {"StratifiedKFold"}
 
@@ -57,12 +55,16 @@ def _grid_size(param_grid: Mapping[str, Sized]) -> int:
     return math.prod(len(v) for v in param_grid.values())
 
 
-def _metrics_fit_task(plan: ExecutionPlan) -> str | None:
+def _grades_on_rare_class(scorer: str) -> bool:
+    return scorer.startswith(("f1", "roc_auc"))
+
+
+def _metrics_fit_task(plan: ExecutionPlan, imbalanced: bool = False) -> str | None:
     """Return what's wrong with cv.scoring, or None if it fits the task.
 
     FR-5.1 names MAE, RMSE and R2 for regression and accuracy and F1 for
     classification. I'm reading that as an error metric plus R2, or accuracy
-    plus some F1.
+    plus some F1. On imbalanced data the first metric has to be F1 or ROC-AUC.
     """
     scoring = set(plan.cv.scoring)
 
@@ -77,6 +79,9 @@ def _metrics_fit_task(plan: ExecutionPlan) -> str | None:
         return "Classification plan has no accuracy in cv.scoring"
     if not any(s.startswith("f1") for s in scoring):
         return "Classification plan has no F1 variant in cv.scoring"
+    first = plan.cv.scoring[0]
+    if imbalanced and not _grades_on_rare_class(first):
+        return f"Classes are imbalanced but cv.scoring picks the winner on {first}"
     return None
 
 
@@ -116,12 +121,9 @@ def review_plan(
 
     # The rule the Sprint 0 spike turned up. llama3.1:8b picked plain KFold on
     # an 11% positive class in 15 of 20 plans and every one passed validation.
+    imbalanced = is_imbalanced(profile)
     fraction = profile.minority_class_fraction
-    if (
-        plan.framing.task_type is TaskType.CLASSIFICATION
-        and fraction is not None
-        and fraction < IMBALANCE_THRESHOLD
-    ):
+    if imbalanced and fraction is not None:
         if plan.cv.strategy not in _STRATIFIED:
             evidence.append(
                 f"Minority class is {fraction:.0%} of rows but cv.strategy is {plan.cv.strategy}"
@@ -158,10 +160,13 @@ def review_plan(
         )
         recommendations.append(f"Set split.random_state={config.seed}")
 
-    problem = _metrics_fit_task(plan)
+    problem = _metrics_fit_task(plan, imbalanced)
     if problem:
         evidence.append(problem)
-        recommendations.append("Fix cv.scoring to match the task type")
+        if imbalanced and "imbalanced" in problem:
+            recommendations.append("Put f1_macro or roc_auc first in cv.scoring")
+        else:
+            recommendations.append("Fix cv.scoring to match the task type")
 
     if not evidence:
         return SupervisorReview(
@@ -307,8 +312,8 @@ class CVScoreInput(BaseModel):
 class EvaluationInput(BaseModel):
     """What the outcome gate reads for one fitted model.
 
-    Stand-in for Area C's `EvaluationReport`. The field names are the same, so
-    `EvaluationInput.model_validate(report.model_dump())` works without renaming.
+    Same fields as Area C's `EvaluationReport`, so
+    `EvaluationInput.model_validate(report.model_dump())` works as is.
     """
 
     estimator: str
@@ -329,20 +334,22 @@ class EvaluationInput(BaseModel):
         return next((m.value for m in self.metrics if m.name == name), None)
 
 
-# FR-5.1 asks for MAE, RMSE and R2 on regression and accuracy and F1 on
-# classification. I added balanced_accuracy since that's what I compare on.
+# Test metrics FR-5.1 asks for.
 REQUIRED_METRICS: dict[TaskType, tuple[str, ...]] = {
     TaskType.REGRESSION: ("mae", "rmse", "r2"),
-    TaskType.CLASSIFICATION: ("accuracy", "balanced_accuracy", "f1_macro"),
+    TaskType.CLASSIFICATION: ("accuracy", "f1_macro"),
 }
 
-# Ours, not from the requirements. R2 because FR-6.1 already names it. Balanced
-# accuracy because plain accuracy lets a DummyClassifier look fine on an 11%
-# class, which is the same problem the plan gate catches.
-COMPARE_METRIC: dict[TaskType, str] = {
-    TaskType.REGRESSION: "r2",
-    TaskType.CLASSIFICATION: "balanced_accuracy",
-}
+# Max CV std before a model counts as unstable. Tommy's example was 0.90 vs 0.60.
+FOLD_STD_LIMIT = 0.10
+
+
+def _compare_metric(plan: ExecutionPlan) -> str:
+    """R2 on regression, otherwise whatever the plan picks the winner on."""
+    if plan.framing.task_type is TaskType.REGRESSION:
+        return "r2"
+    # Match Area C's short metric names.
+    return plan.cv.scoring[0].removeprefix("neg_")
 
 
 def _metric_problems(report: EvaluationInput) -> list[str]:
@@ -352,7 +359,7 @@ def _metric_problems(report: EvaluationInput) -> list[str]:
     for name in REQUIRED_METRICS[report.task_type]:
         if name not in names:
             problems.append(f"{report.estimator} has no {name} on the test set")
-    # FR-014. A blank metric is fine if it says why. Without a reason it looks like a bug.
+    # FR-014. Blank is fine if it says why.
     for m in report.metrics:
         if m.value is None and not m.unavailable_reason:
             problems.append(f"{report.estimator} {m.name} is blank with no reason")
@@ -379,13 +386,8 @@ def review_outcome(
 ) -> SupervisorReview:
     """FR-6.1 gate 3. Runs after evaluate, before anything is reported.
 
-    Checks that every planned model got evaluated, the metrics are all
-    there, the best candidate beats its own baseline, and on regression that the
-    best R2 isn't below 0. `errors` is any step error the graph caught, and each
-    one asks for a retry.
-
-    Problems give REVISE until config.max_iterations is used up, then REJECT,
-    the same as the plan gate.
+    `errors` is any step error the graph caught. Problems give REVISE until
+    config.max_iterations is used up, then REJECT, same as the plan gate.
     """
     evidence: list[str] = []
     recommendations: list[str] = []
@@ -395,7 +397,7 @@ def review_outcome(
         evidence.append(f"Step error: {error}")
         recommendations.append("Retry the failed step")
 
-    # A report for the wrong task means the metrics below aren't comparable.
+    # Metrics from the wrong task aren't comparable.
     for report in (baseline, *candidates):
         if report.task_type is not task:
             evidence.append(
@@ -408,7 +410,7 @@ def review_outcome(
         evidence.append(f"Baseline is {baseline.estimator} but the plan says {plan.baseline}")
         recommendations.append(f"Evaluate {plan.baseline} as the baseline")
 
-    # Only planned models count. Anything extra didn't come from the plan.
+    # Only planned models count.
     planned = {c.estimator for c in plan.candidates}
     evaluated = {c.estimator for c in candidates}
     for missing in sorted(planned - evaluated):
@@ -423,7 +425,7 @@ def review_outcome(
             evidence.append(problem)
             recommendations.append(f"Re-run evaluate for {report.estimator}")
 
-    metric = COMPARE_METRIC[task]
+    metric = _compare_metric(plan)
     best = _best(candidates, metric)
     base_score = baseline.value(metric)
 
@@ -441,10 +443,19 @@ def review_outcome(
                 f"{baseline.estimator} at {base_score:.3f}"
             )
             recommendations.append("Revise the candidates or preprocessing")
-        # FR-6.1 names this one directly. Below 0 is worse than predicting the mean.
+        # FR-6.1. Below 0 is worse than predicting the mean.
         if task is TaskType.REGRESSION and score < 0:
             evidence.append(f"Best candidate {model.estimator} has test r2 {score:.3f}, below 0")
             recommendations.append("Revise the candidates or preprocessing")
+        # Big swings between folds means it isn't generalizing. Skipped if not scored.
+        cv = model.cv_scores.get(metric)
+        if cv is not None and cv.std > FOLD_STD_LIMIT:
+            folds = ", ".join(f"{f:.2f}" for f in cv.folds)
+            evidence.append(
+                f"Best candidate {model.estimator} {metric} swings across folds "
+                f"(std {cv.std:.2f}, folds {folds})"
+            )
+            recommendations.append("Try heavier regularization or a simpler model")
 
     if not evidence and best is not None and base_score is not None:
         model, score = best

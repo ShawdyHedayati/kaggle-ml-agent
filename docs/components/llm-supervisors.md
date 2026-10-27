@@ -15,7 +15,8 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | Function / class | Signature | Notes |
 | -- | -- | -- |
 | `ExecutionPlan` | pydantic model (`agents/llm_models.py`) | Framing, baseline, 1 to 4 candidates, preprocessing, split, CV. Stays in `llm_models.py` until it stops moving, then gets proposed for `models.py`. |
-| `ProfileInput` | pydantic model (`agents/plan_generator.py`) | Stand-in for Area C's dataset profile. Field names are provisional. |
+| `ProfileInput` | pydantic model (`agents/plan_generator.py`) | The planner's view of the dataset profile. Same field names as Area C's `DatasetProfile`, plus `n_classes`. |
+| `is_imbalanced` | `(profile: ProfileInput) -> bool` | Whether the minority class is under the imbalance line, scaled for multi-class. |
 | `offline_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | Fixed rules, deterministic. |
 | `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError`. |
 | `review_plan` | `(plan, profile, config, iteration=0) -> SupervisorReview` | Plan gate (FR-008). |
@@ -45,7 +46,8 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
 - Candidates: Ridge + RandomForest for regression, LogisticRegression + RandomForest
   for classification.
 - Classification: `StratifiedKFold`, stratified split, `DummyClassifier`,
-  scoring `accuracy` + `f1_macro`.
+  scoring `accuracy` + `f1_macro`. On imbalanced data `f1_macro` goes first, since
+  the first metric picks the winner and accuracy rewards always guessing the big class.
 - Regression: `KFold`, unstratified split, `DummyRegressor`, scoring MAE, RMSE, `r2`.
 - Scaling is on when any candidate is coefficient based.
 - `n_splits` is 5 when the profile has at least 1000 rows, otherwise 3. The 1000-row
@@ -57,14 +59,16 @@ Deterministic checks, all collected before a verdict:
 1. Baseline matches the task type.
 2. Each candidate fits the task type: LogisticRegression only on classification,
    Ridge and Lasso only on regression. RandomForest and LightGBM are fine on both.
-3. If classification and the minority class is under `IMBALANCE_THRESHOLD` (0.20):
-   CV must be stratified and the split must be stratified.
+3. If `is_imbalanced(profile)`: CV must be stratified and the split must be stratified.
+   The line is `IMBALANCE_THRESHOLD` (0.20) for two classes, scaled to
+   `0.20 * 2 / n_classes` for more, so 10 classes trips at 4%.
 4. Each candidate's grid size (product of value-list lengths) is within
    `cv.max_param_combinations`.
 5. Scaling is on if any candidate is Ridge, Lasso, or LogisticRegression.
 6. `split.random_state` equals `config.seed`.
 7. Scoring fits the task: regression needs an MAE/MSE/RMSE metric and `r2`;
-   classification needs `accuracy` and an F1 variant.
+   classification needs `accuracy` and an F1 variant. On imbalanced data the first
+   metric has to be an F1 variant or ROC-AUC.
 
 No findings: `ACCEPT`. Findings with `iteration < config.max_iterations`: `REVISE`.
 Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidence line.
@@ -87,14 +91,18 @@ collected before a verdict:
 4. Every planned candidate has an evaluation, and nothing was evaluated that the plan
    didn't ask for.
 5. Each report has the required test metrics: `mae`, `rmse`, `r2` for regression;
-   `accuracy`, `balanced_accuracy`, `f1_macro` for classification. A metric with no
-   value needs an `unavailable_reason` (FR-014).
+   `accuracy`, `f1_macro` for classification. A metric with no value needs an
+   `unavailable_reason` (FR-014).
 6. The best candidate beats the baseline on the compare metric: `r2` for regression,
-   `balanced_accuracy` for classification. A tie counts as not beating it.
+   and for classification the plan's first `cv.scoring` metric (`f1_macro` on
+   imbalanced data). A tie counts as not beating it.
 7. Regression only: the best candidate's test `r2` is not below 0 (FR-6.1).
+8. The best candidate's CV std on the compare metric is at most `FOLD_STD_LIMIT`
+   (0.10). Skipped if the search didn't score that metric.
 
-The compare metrics are a team choice. Balanced accuracy is used because plain
-accuracy lets a majority-class dummy look good on an imbalanced target.
+There's no train/test gap check. The sponsor advised against it (2026-10-27): a tree
+model with a bigger gap can still have the better test score, and a gap check would
+throw it out. Fold variation is the overfitting signal instead.
 
 No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
 spent, the same as the plan gate.
@@ -111,9 +119,11 @@ spent, the same as the plan gate.
 - `RunConfig.provider`: only `"none"` works.
 - `RunConfig.seed`: copied into the plan and checked by the plan gate.
 - `RunConfig.max_iterations`: revision budget for the plan gate and the outcome gate.
-- `IMBALANCE_THRESHOLD` in `supervisors.py`: 0.20. Team choice, not from the requirements.
-- `REQUIRED_METRICS` and `COMPARE_METRIC` in `supervisors.py`: what the outcome gate
-  requires and compares on, per task type.
+- `IMBALANCE_THRESHOLD` in `plan_generator.py` (re-exported from `supervisors.py`): 0.20
+  for two classes. Our choice, confirmed by the sponsor on 2026-10-27.
+- `REQUIRED_METRICS` in `supervisors.py`: test metrics the outcome gate requires.
+- `FOLD_STD_LIMIT` in `supervisors.py`: 0.10. Team choice, based on the sponsor's
+  example of an unstable model (0.90 and 0.60 on two folds).
 
 ## Tests
 All offline. Shared fixtures are in `tests/unit/conftest.py`.
@@ -127,8 +137,9 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 ## Known limitations
 - Live LLM planning (pydantic-ai) and retry backoff are not implemented.
 - The `final_answer` gate is not implemented.
-- The outcome gate does not flag overfitting yet. The gap that counts is an open
-  question for the sponsor, the same as `IMBALANCE_THRESHOLD`.
+- No train-vs-test check yet. The sponsor suggested using one only to make the
+  agent try heavier regularization, not to fail a run. Area C's results don't include
+  train scores yet.
 - The outcome gate isn't wired into the graph yet. That's Area B's `review_result` node.
 - `ProfileInput` is provisional until Area C's dataset profile lands.
 
@@ -137,3 +148,5 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-10-14: offline planner, plan schema, plan gate, and pre-execution gate
 - 2026-10-14: plan gate checks estimator vs. task; pre-execution gate handles a BOM
 - 2026-10-25: outcome gate and `EvaluationInput`
+- 2026-10-27: sponsor feedback: F1 first on imbalanced data, multi-class imbalance line,
+  fold-stability check in the outcome gate

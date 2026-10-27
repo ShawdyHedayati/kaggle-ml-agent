@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from kaggle_ml_agent.agents.models import Decision, TaskType
 from kaggle_ml_agent.agents.plan_generator import offline_plan
-from kaggle_ml_agent.agents.supervisors import EvaluationInput, MetricInput, review_outcome
+from kaggle_ml_agent.agents.supervisors import (
+    CVScoreInput,
+    EvaluationInput,
+    MetricInput,
+    review_outcome,
+)
 
 
 def _regression(estimator, r2, mae=10.0, rmse=15.0):
@@ -20,15 +25,14 @@ def _regression(estimator, r2, mae=10.0, rmse=15.0):
     )
 
 
-def _classification(estimator, balanced):
+def _classification(estimator, f1, accuracy=0.89):
     return EvaluationInput(
         estimator=estimator,
         task_type=TaskType.CLASSIFICATION,
         n_test=9643,
         metrics=[
-            MetricInput(name="accuracy", value=0.89),
-            MetricInput(name="balanced_accuracy", value=balanced),
-            MetricInput(name="f1_macro", value=0.6),
+            MetricInput(name="accuracy", value=accuracy),
+            MetricInput(name="f1_macro", value=f1),
         ],
     )
 
@@ -51,7 +55,7 @@ def test_outcome_gate_accepts_a_good_classification_run(churn_profile, config):
         _classification("LogisticRegression", 0.71),
         _classification("RandomForest", 0.68),
     ]
-    review = review_outcome(candidates, _classification("DummyClassifier", 0.5), plan, config)
+    review = review_outcome(candidates, _classification("DummyClassifier", 0.47), plan, config)
     assert review.decision is Decision.ACCEPT
 
 
@@ -59,10 +63,10 @@ def test_outcome_gate_catches_no_better_than_baseline(churn_profile, config):
     """On an 11% class, a model that only predicts the majority ties the dummy."""
     plan = offline_plan(churn_profile, config)
     candidates = [
-        _classification("LogisticRegression", 0.5),
-        _classification("RandomForest", 0.5),
+        _classification("LogisticRegression", 0.47),
+        _classification("RandomForest", 0.47),
     ]
-    review = review_outcome(candidates, _classification("DummyClassifier", 0.5), plan, config)
+    review = review_outcome(candidates, _classification("DummyClassifier", 0.47), plan, config)
     assert review.decision is Decision.REVISE
     assert any("doesn't beat" in e for e in review.evidence)
 
@@ -160,7 +164,7 @@ def test_outcome_gate_catches_a_blank_metric_with_no_reason(house_profile, confi
 def test_outcome_gate_allows_a_blank_metric_with_a_reason(churn_profile, config):
     """A dummy that never predicts one class has no defined precision, and says so."""
     plan = offline_plan(churn_profile, config)
-    dummy = _classification("DummyClassifier", 0.5)
+    dummy = _classification("DummyClassifier", 0.47)
     dummy.metrics.append(
         MetricInput(
             name="precision_macro",
@@ -221,3 +225,63 @@ def test_outcome_gate_catches_a_baseline_with_no_compare_metric(house_profile, c
     review = review_outcome(_house_results(), dummy, plan, config)
     assert review.decision is Decision.REVISE
     assert any("Baseline DummyRegressor has no r2" in e for e in review.evidence)
+
+
+def test_outcome_gate_grades_imbalanced_data_on_f1_not_accuracy(churn_profile, config):
+    """Tommy's accuracy trap. 89% accuracy from always guessing the big class."""
+    plan = offline_plan(churn_profile, config)
+    candidates = [
+        _classification("LogisticRegression", 0.47, accuracy=0.89),
+        _classification("RandomForest", 0.47, accuracy=0.90),
+    ]
+    dummy = _classification("DummyClassifier", 0.47, accuracy=0.89)
+    review = review_outcome(candidates, dummy, plan, config)
+    assert review.decision is Decision.REVISE
+    assert any("f1_macro" in e for e in review.evidence)
+
+
+def test_outcome_gate_grades_balanced_data_on_accuracy(churn_profile, config):
+    balanced = churn_profile.model_copy(update={"minority_class_fraction": 0.48})
+    plan = offline_plan(balanced, config)
+    candidates = [
+        _classification("LogisticRegression", 0.7, accuracy=0.74),
+        _classification("RandomForest", 0.7, accuracy=0.71),
+    ]
+    dummy = _classification("DummyClassifier", 0.35, accuracy=0.52)
+    review = review_outcome(candidates, dummy, plan, config)
+    assert review.decision is Decision.ACCEPT
+    assert any("accuracy 0.740" in e for e in review.evidence)
+
+
+def test_outcome_gate_catches_a_model_that_swings_across_folds(house_profile, config):
+    """Tommy's example: 0.90 on one fold and 0.60 on another."""
+    plan = offline_plan(house_profile, config)
+    forest = _regression("RandomForest", 0.82)
+    forest.cv_scores = {"r2": CVScoreInput(mean=0.75, std=0.15, folds=[0.90, 0.60, 0.75])}
+    review = review_outcome(
+        [_regression("Ridge", 0.71), forest], _regression("DummyRegressor", 0.0), plan, config
+    )
+    assert review.decision is Decision.REVISE
+    assert any("swings across folds" in e for e in review.evidence)
+    assert any("regularization" in r for r in review.recommendations)
+
+
+def test_outcome_gate_allows_small_fold_variation(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    forest = _regression("RandomForest", 0.82)
+    forest.cv_scores = {"r2": CVScoreInput(mean=0.8, std=0.03, folds=[0.78, 0.84, 0.79])}
+    review = review_outcome(
+        [_regression("Ridge", 0.71), forest], _regression("DummyRegressor", 0.0), plan, config
+    )
+    assert review.decision is Decision.ACCEPT
+
+
+def test_outcome_gate_does_not_fail_on_a_train_test_gap(house_profile, config):
+    """Tommy: a tree at 0.85 test beats a linear model at 0.68, gap or not."""
+    plan = offline_plan(house_profile, config)
+    forest = _regression("RandomForest", 0.85)
+    forest.cv_scores = {"r2": CVScoreInput(mean=0.84, std=0.02, folds=[0.83, 0.86, 0.84])}
+    ridge = _regression("Ridge", 0.68)
+    review = review_outcome([ridge, forest], _regression("DummyRegressor", 0.0), plan, config)
+    assert review.decision is Decision.ACCEPT
+    assert any("RandomForest" in e for e in review.evidence)
