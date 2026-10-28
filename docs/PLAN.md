@@ -36,7 +36,7 @@ PM responsibilities:
 | A. LLM prompts & 4 supervisors | Bellarose (@BellaroseJardin) | TBD | pydantic-ai, plan generation, critique gates |
 | B. pydantic-graph state machine + contracts | Isak | TBD | nodes, transitions, retries, ask_user, `models.py` |
 | C. scikit-learn ML tools | Kyle (@kyle-bertrand), confirmed | Spencer | EDA, preprocessing, fitting, CV, metrics |
-| D. Memory, JSONL, compaction | Spencer (@spencerpcode-cmd), confirmed| Shawdy | event log, snapshots, resume, compaction |
+| D. Memory, JSONL, compaction | Spencer (@spencerpcode-cmd), confirmed | Shawdy | event log, snapshots, resume, compaction |
 | E. CLI, Kaggle, harness, E2E tests, repo infra | Shawdy | TBD | integration lead for the code |
 
 Backups review the owner's PRs and could pick up the work. Suggested rotation:
