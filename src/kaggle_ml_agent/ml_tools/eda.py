@@ -28,7 +28,8 @@ IDENTIFIER_UNIQUE_FRACTION = 0.9
 MIN_ROWS_FOR_IDENTIFIER = 20
 # Above this skew a target or feature is flagged as heavily skewed.
 SKEW_WARNING = 1.0
-# Spike 0001 / Area A's gate both use 20% as the imbalance line.
+# Imbalance line for two classes, scaled by 2 / n_classes like Area A's `is_imbalanced`
+# (10 classes trips at 4%). Tommy confirmed it on 10/27.
 IMBALANCE_THRESHOLD = 0.2
 
 
@@ -114,11 +115,10 @@ def _as_float(value: object) -> float | None:
 
 
 def _column_kind(series: pd.Series) -> ColumnKind:
-    if pd.api.types.is_bool_dtype(series):
-        return "categorical"
     if pd.api.types.is_datetime64_any_dtype(series):
         return "datetime"
-    if pd.api.types.is_numeric_dtype(series):
+    # Booleans are numeric to pandas but are really two categories.
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
         return "numeric"
     return "categorical"
 
@@ -146,7 +146,7 @@ def _profile_column(series: pd.Series, name: str, n_rows: int) -> ColumnProfile:
         is_constant=n_unique <= 1,
         is_identifier_like=False,
     )
-    if kind == "numeric" and not pd.api.types.is_bool_dtype(series):
+    if kind == "numeric":
         values = present.astype("float64")
         q1, q3 = values.quantile(0.25), values.quantile(0.75)
         spread = 1.5 * (q3 - q1)
@@ -251,8 +251,9 @@ def _recommendations(profile: DatasetProfile) -> list[str]:
     # Only for targets that are clearly classes; a 15-level integer target may be a count.
     looks_like_classes = target.kind == "categorical" or target.n_unique == 2
     minority = target.minority_class_fraction
-    if looks_like_classes and minority is not None and minority < IMBALANCE_THRESHOLD:
-        recs.append("Minority class is under 20%; stratify the split and CV folds.")
+    line = IMBALANCE_THRESHOLD * 2 / max(profile.n_classes or 2, 2)
+    if looks_like_classes and minority is not None and minority < line:
+        recs.append(f"Minority class is under {line:.0%}; stratify the split and CV folds.")
     if not looks_like_classes and target.skew is not None and target.skew > SKEW_WARNING:
         recs.append("Target is right-skewed; consider fitting on log1p(target).")
     return recs
@@ -318,6 +319,8 @@ def profile_dataset(
         target_col = next(c for c in columns if c.name == target)
         profile.target = _profile_target(df[target], target_col, max_categories)
         profile.minority_class_fraction = profile.target.minority_class_fraction
+        if profile.target.class_fractions:
+            profile.n_classes = len(profile.target.class_fractions)
     profile.observations = _observations(profile, max_categories)
     profile.recommendations = _recommendations(profile)
     return profile

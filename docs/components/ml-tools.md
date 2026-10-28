@@ -48,11 +48,12 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
   ([ADR 0003](../adr/0003-ml-tool-result-models.md)). `DatasetProfile` has the same
   field names as Area A's placeholder `ProfileInput` (`target_column`,
   `numeric_columns`, `categorical_columns`, `n_rows`, `minority_class_fraction`,
-  `has_missing_values`). The task type comes from `TaskInference.task_type`.
+  `n_classes`, `has_missing_values`). The task type comes from
+  `TaskInference.task_type`.
 
 | Model | Key fields |
 | -- | -- |
-| `DatasetProfile` | `n_rows`, `n_columns`, `columns`, `duplicate_column_names`, `n_duplicate_rows`, `constant_columns`, `identifier_columns`, `numeric_like_text_columns`, `target`, `numeric_columns`, `categorical_columns`, `excluded_columns` (name to reason), `has_missing_values`, `minority_class_fraction`, `observations`, `recommendations` |
+| `DatasetProfile` | `n_rows`, `n_columns`, `columns`, `duplicate_column_names`, `n_duplicate_rows`, `constant_columns`, `identifier_columns`, `numeric_like_text_columns`, `target`, `numeric_columns`, `categorical_columns`, `excluded_columns` (name to reason), `has_missing_values`, `minority_class_fraction`, `n_classes`, `observations`, `recommendations` |
 | `ColumnProfile` | `kind` (numeric / categorical / datetime), missingness, `n_unique`, `is_constant`, `is_identifier_like`, `is_numeric_like_text`, `parse_failures`, numeric stats (mean, std, min, max, skew, IQR outlier count), `top_values` |
 | `TargetProfile` | `kind`, `n_missing`, `n_unique`, `is_integer_valued`, `is_numeric_like_text`, `skew`, `class_fractions`, `minority_class_fraction` |
 | `TaskInference` | `task_type`, `target_column`, `needs_confirmation`, `reason`, `evidence`, `numeric_columns`, `categorical_columns`, `excluded_columns` |
@@ -86,7 +87,8 @@ flowchart LR
 5. Writes observations (facts: size, duplicate rows, missingness, high cardinality,
    skew above 1, outliers, class balance) separately from recommendations (coerce
    numeric text, drop identifiers, rename duplicates, stratify when a class target's
-   minority class is under 20%, log-transform a numeric target with skew above 1).
+   minority class is under 20% x 2 / `n_classes` (20% for two classes, 4% for ten),
+   log-transform a numeric target with skew above 1).
 
 ### `infer_task`
 | Evidence | Framing | `needs_confirmation` |
@@ -125,7 +127,7 @@ Module constants, not CLI flags yet:
 | `IDENTIFIER_UNIQUE_FRACTION` | 0.9 | `eda.py` |
 | `MIN_ROWS_FOR_IDENTIFIER` | 20 | `eda.py` |
 | `SKEW_WARNING` | 1.0 | `eda.py` |
-| `IMBALANCE_THRESHOLD` | 0.2 | `eda.py` (same line as Area A's plan gate) |
+| `IMBALANCE_THRESHOLD` | 0.2 for two classes, scaled by 2 / `n_classes` | `eda.py` (same rule as Area A's `is_imbalanced`) |
 | `MAX_CLASSES` | 20 | `framing.py` |
 | `AMBIGUOUS_MAX_CLASSES` | 10 | `framing.py` |
 
@@ -136,7 +138,8 @@ Module constants, not CLI flags yet:
 - `tests/unit/test_eda.py`: BOM and leading-space handling, duplicate header
   rejection, currency coercion with failure counts, identifier / constant /
   numeric-text detection, duplicate rows and names, class balance and the stratify
-  recommendation, the log-target recommendation, determinism, invalid inputs.
+  recommendation (including the multi-class line), the log-target recommendation,
+  determinism, invalid inputs.
 - `tests/unit/test_framing.py`: every framing rule in the table above, overrides,
   and every refusal.
 
@@ -158,3 +161,5 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 - 2026-10-14: added `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
   `infer_task` and their result models; replaced the empty `tools.py` with
   `eda.py`, `framing.py` and `schemas.py` (issue #9)
+- 2026-10-28: stratify recommendation scales its imbalance line with the class count,
+  matching Area A; added `DatasetProfile.n_classes`

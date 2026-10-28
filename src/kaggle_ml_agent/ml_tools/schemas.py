@@ -77,6 +77,8 @@ class DatasetProfile(BaseModel):
     excluded_columns: dict[str, str] = Field(default_factory=dict)
     has_missing_values: bool
     minority_class_fraction: float | None = None
+    # Set when the target has class fractions; Area A scales its imbalance line by it.
+    n_classes: int | None = None
     # FR-004 asks to keep these two apart.
     observations: list[str] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)

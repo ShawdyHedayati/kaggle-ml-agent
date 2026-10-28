@@ -96,7 +96,19 @@ def test_profile_class_balance_and_stratify_recommendation():
     assert profile.target is not None
     assert profile.target.class_fractions == {"no": 0.85, "yes": 0.15}
     assert profile.minority_class_fraction == 0.15
-    assert any("stratify" in r for r in profile.recommendations)
+    assert profile.n_classes == 2
+    assert any("under 20%; stratify" in r for r in profile.recommendations)
+
+
+def test_profile_imbalance_line_scales_with_classes():
+    # Four classes: the line is 20% * 2 / 4 = 10%, so a 15% minority is not imbalanced.
+    df = pd.DataFrame({"x": range(20), "y": ["a"] * 3 + ["b"] * 5 + ["c"] * 6 + ["d"] * 6})
+
+    profile = profile_dataset(df, target="y")
+
+    assert profile.n_classes == 4
+    assert profile.minority_class_fraction == 0.15
+    assert not any("stratify" in r for r in profile.recommendations)
 
 
 def test_profile_skewed_target_recommends_log():
