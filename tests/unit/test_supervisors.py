@@ -165,3 +165,39 @@ def test_flags_unknown_excluded_column(churn_profile, churn_csv, config):
     plan.framing.excluded_columns = ["not_a_real_column"]
     review = review_pre_execution(churn_csv, plan)
     assert review.decision is Decision.REVISE
+
+
+def test_plan_gate_catches_accuracy_first_on_imbalanced_data(churn_profile, config):
+    """Tommy's accuracy trap. The first metric picks the winner."""
+    plan = offline_plan(churn_profile, config)
+    plan.cv.scoring = ["accuracy", "f1_macro"]
+    review = review_plan(plan, churn_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("f1_macro or roc_auc" in r for r in review.recommendations)
+
+
+def test_plan_gate_allows_accuracy_first_on_balanced_data(churn_profile, config):
+    balanced = churn_profile.model_copy(update={"minority_class_fraction": 0.48})
+    plan = offline_plan(balanced, config)
+    assert plan.cv.scoring[0] == "accuracy"
+    assert review_plan(plan, balanced, config).decision is Decision.ACCEPT
+
+
+def test_plan_gate_scales_the_line_for_multi_class(churn_profile, config):
+    """15% isn't imbalanced with 10 classes, an even share is 10%."""
+    ten_classes = churn_profile.model_copy(
+        update={"minority_class_fraction": 0.15, "n_classes": 10}
+    )
+    plan = offline_plan(ten_classes, config)
+    plan.cv.strategy = "KFold"
+    plan.split.stratify = False
+    assert review_plan(plan, ten_classes, config).decision is Decision.ACCEPT
+
+
+def test_plan_gate_still_catches_a_tiny_class_in_multi_class(churn_profile, config):
+    ten_classes = churn_profile.model_copy(
+        update={"minority_class_fraction": 0.02, "n_classes": 10}
+    )
+    plan = offline_plan(ten_classes, config)
+    plan.cv.strategy = "KFold"
+    assert review_plan(plan, ten_classes, config).decision is Decision.REVISE

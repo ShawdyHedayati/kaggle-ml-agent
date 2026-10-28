@@ -81,3 +81,9 @@ def test_plan_schema_refuses_an_oversized_search_budget(churn_profile, config):
     bad["cv"]["max_param_combinations"] = 50
     with pytest.raises(ValueError):
         ExecutionPlan.model_validate(bad)
+
+
+def test_offline_plan_puts_f1_first_on_imbalanced_data(churn_profile, config):
+    plan = offline_plan(churn_profile, config)
+    assert plan.cv.scoring[0] == "f1_macro"
+    assert "accuracy" in plan.cv.scoring
