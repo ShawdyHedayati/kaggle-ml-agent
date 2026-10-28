@@ -33,15 +33,18 @@ repos:
         args: [--fix]
       - id: ruff-format
 
-  - repo: https://github.com/compilerla/conventional-pre-commit
-    rev: v3.4.0
-    hooks:
-      - id: conventional-pre-commit
-        stages: [commit-msg]
-        args: [feat, fix, docs, refactor, test, chore, ci, perf, build]
-
   - repo: local
     hooks:
+      # Conventional Commits. Same script CI runs on PR titles, so the type list
+      # lives in one place (scripts/check_commit_msg.py). Allows git-generated
+      # merge and fixup!/squash! commits; those get squashed away on merge.
+      - id: conventional-commit
+        name: Conventional Commit message
+        language: python
+        entry: python scripts/check_commit_msg.py
+        stages: [commit-msg]
+        always_run: true
+
       - id: block-datasets
         name: Block raw datasets and state files (use tests/fixtures for small test data)
         language: fail

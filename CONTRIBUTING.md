@@ -39,7 +39,8 @@ Branches should live **days, not weeks**. If yours is getting big, split it.
 
 ## 3. Commit messages: Conventional Commits
 
-Enforced by a commit-msg hook.
+Enforced by a commit-msg hook, and CI runs the same check on PR titles
+(`scripts/check_commit_msg.py`, the one place the type list lives).
 
 ```
 <type>(<scope>): <imperative summary, lowercase, no period>
@@ -47,7 +48,14 @@ Enforced by a commit-msg hook.
 <optional body: why, not what>
 ```
 
+Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `perf`, `build`, `spike`
+(add `!` before the colon for a breaking change)
+
 Scopes: `llm`, `graph`, `ml-tools`, `memory`, `cli`, `docs`, `infra`
+
+Merge commits git writes for you (`git merge main`, `git pull`, GitHub's
+"Update branch") and `fixup!` / `squash!` commits pass the hook. They get
+squashed away on merge. PR titles never get that pass.
 
 ```
 feat(ml-tools): add cardinality threshold to one-hot encoder
