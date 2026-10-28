@@ -10,15 +10,42 @@ headings below. Real results only: commands run, versions, numbers, what broke.
 
 ## Area A: LLM access and structured output (Bellarose)
 
+- Issue: #3
+- Date: 2026-10-14
+- Timebox: Sprint 0
+
 ### Questions
 - Which LLMs can we actually reach? (Ollama locally, sponsor key, HPC)
 - Can a small model return a valid typed plan reliably (how many out of 10)?
+- Can a small local model return structured output we can rely on, and is what it
+  returns any good?
 
 ### What we tried
+- Models: `llama3.1:8b` and `qwen2.5:7b`, 4-bit, run locally through Ollama.
+- 20 plans generated per model.
+- Compared two pydantic-ai output modes: tool calling and `NativeOutput`.
+- Gave the model a plan seeded with five deliberate errors and asked it to review it.
 
 ### Results
+All figures below are for `llama3.1:8b`. `qwen2.5:7b` was also run; its numbers are
+not reported here.
+
+- Tool calling gave 3 of 20 parseable plans. `NativeOutput` gave 20 of 20 and was
+  roughly twice as fast.
+- The important result: of the 20 plans that parsed, 15 chose plain `KFold` on a
+  classification target where only 11% of rows were positive. All 15 were
+  schema-valid.
+- The model approved the plan seeded with five deliberate errors.
 
 ### Recommendation
+A schema checks the shape of an answer, not its quality, and the model cannot
+reliably review its own output.
+
+This is why every supervisor gate runs deterministic Python checks before the LLM
+critique, and why a failed deterministic check cannot be overturned by the critique.
+
+Gate rule from this spike: the stratification check in `review_plan`, which fires
+when the task is classification and the minority class is under 20% of rows.
 
 ---
 
