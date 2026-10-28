@@ -4,7 +4,7 @@
 - Status: Partial. Offline planner, plan gate, and pre-execution gate are implemented.
   The live LLM planner, outcome gate, and final-answer gate are not implemented.
 - Requirements: FR-2.1, FR-2.2, FR-005, FR-006, FR-007, FR-008, FR-010, FR-011, FR-012,
-  FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008
+  FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008, NFR-2 (backoff, not implemented)
 
 ## Purpose
 Produce a typed `ExecutionPlan` for a run and check it with deterministic supervisor

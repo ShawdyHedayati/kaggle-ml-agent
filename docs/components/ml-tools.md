@@ -1,7 +1,7 @@
 # Scikit-Learn ML Tools
 
 - Owner: Area C (Kyle)
-- Status: Not implemented
+- Status: In progress (registry implemented, tools not yet)
 - Requirements: FR-003, FR-004, FR-005, FR-007, FR-009 to FR-015, NFR-002, NFR-004
 
 ## Purpose
@@ -54,3 +54,4 @@ Where they live and what they prove.
 - 2026-09-29: scaffold created
 - 2026-10-14: fixed docstring line length in tools.py
 - 2026-10-14: filled in owner details, purpose, files, and registry interface
+- 2026-10-14: status set to in progress; car dataset picked in spike 0001 (issue #8)
