@@ -58,60 +58,65 @@ Roles can change at a sprint review if the work shifts. That's normal, see below
 
 Dates assume the term ends around **Dec 11**. Adjust once we confirm the course calendar.
 
+A box is checked when the work is merged to `main` (or, for process items, actually
+happened). Anything in review links its PR.
+
 ### Sprint 0: Foundation (Sep 29 to Oct 4)
 Goal: everyone can build, test, and open a PR. Roles picked. Biggest unknowns spiked.
-- [ ] PM/E: repo settings, branch protection, labels, `uv lock` committed
-- [ ] PM: run role picking, fill in the table and CODEOWNERS
-- [ ] PM: send sponsor questions from `open-questions.md`
-- [ ] All: clone, `mise run setup`, `mise run check` green on your machine (Windows + Mac/Linux)
-- [ ] All: open a tiny PR (add your name to the table above) to practice the workflow
+- [x] PM/E: repo settings, labels, `uv lock` committed
+- [ ] PM/E: branch protection (blocked: GitHub needs Pro, or a public repo, to protect `main` on a private repo)
+- [x] PM: run role picking, fill in the table and CODEOWNERS
+- [x] PM: send sponsor questions from `open-questions.md` (answers still to be recorded there)
+- [x] All: clone, `mise run setup`, `mise run check` green on your machine (Windows + Mac/Linux)
+- [x] All: open a tiny PR (add your name to the table above) to practice the workflow
 - [ ] B: review and merge v0 contracts in `agents/models.py` with input from everyone
 
 **Feasibility spikes** (timeboxed, 2 to 4 hours each, results in `docs/spikes/`):
 - [x] A: which LLMs can we actually reach? (Ollama on our laptops, sponsor key, HPC)
 - [x] A: can a small model (llama3.1:8b / flash) return valid structured output reliably?
 - [x] B: hello-world pydantic-graph with 3 nodes, a retry, and a pause/resume
-- [ ] C: pick the car dataset; does a plain sklearn pipeline run under 3 min on a laptop?
-  (in progress: fixture run takes 0.4 s, full dataset not picked yet, see spike 0001)
+- [x] C: pick the car dataset; does a plain sklearn pipeline run under 3 min on a laptop?
+  (`all_ultimate_cars.csv`, target `Avg_Cost`; full search budget runs in under 5 s, see spike 0001)
 - [ ] D: what does a JSONL log for one fake run look like, and how many tokens is it?
-  (in progress: minimal 8-event run measured, multi-iteration run next sprint, see `docs/spikes/0001-sprint0-feasibility.md`)
+  (in progress: minimal 8-event run measured; the multi-iteration numbers are still an estimate, see `docs/spikes/0001-sprint0-feasibility.md`)
 - [ ] E (Shawdy): Kaggle API download works on Windows and Mac; FastMCP hello-world
+  (not written up yet, spike 0001 section is empty)
 
 Spike results decide whether Sprint 1 goes as written.
 
 ### Sprint 1: Deterministic core (Oct 5 to Oct 18)
 Goal: pure-Python pipeline works end to end with no graph and no LLM.
-- C: `profile_dataset`, `infer_task`, `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate`
-- D: `JsonlMemory` append/read, `RunStore` protocol, SQLite skeleton
-- B: node definitions + transitions table in docs, graph skeleton with stub nodes
+- [ ] C: `profile_dataset`, `infer_task`, `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate`, plus `ml_tools/schemas.py` (ADR 0003)
+- [ ] D: `JsonlRunStore` append/read and snapshots (in review, #17), `RunStore` protocol additions (#23), SQLite run index (not started)
+- [ ] B: node definitions + transitions table in docs, graph skeleton with stub nodes
 - [x] A: offline planner (`provider="none"`), plan schema, pre-execution gate (deterministic)
-- E: CLI wiring to harness, Kaggle download, input manifest with SHA-256 (FR-002)
+- [ ] E: CLI wiring to harness (`--state-file` in review, #21), Kaggle download, input manifest with SHA-256 (FR-002)
 
 ### Sprint 2: Orchestrator (Oct 19 to Nov 1)
 Goal: graph runs the full offline pipeline and writes JSONL + snapshot.
 **Milestone: car dataset cleaned and modeled with no manual steps (proposal Phase 2).**
-- B: all 9 nodes live, bounded retries, ask_user pause/resume
-- D: snapshot save/load, resume from checkpoint (FR-019)
-- C: min(precision, recall) @15% custom metric, feature importances
-- E: offline E2E integration test in CI
+- [ ] B: all 9 nodes live, bounded retries, ask_user pause/resume
+- [ ] D: snapshot save/load, resume from checkpoint (FR-019)
+- [ ] C: min(precision, recall) @15% custom metric, feature importances
+- [ ] E: offline E2E integration test in CI
 
 ### Sprint 3: LLM + self-critique (Nov 2 to Nov 15)
 Goal: live planner and 4 supervisors with bounded revision loop.
 **Milestone: demonstrate R² improvement across iterations (e.g. ~0.26 to ~0.79).**
-- A: pydantic-ai planner, 4 supervisors, exponential backoff
-- D: compaction at ~8k tokens without losing audit evidence
-- C: log-transform target, QuantileTransformer option
-- B + A: test proving LLM text cannot bypass a failed deterministic gate (NFR-003)
+- [ ] A: pydantic-ai planner, 4 supervisors, exponential backoff
+- [ ] D: compaction at ~8k tokens without losing audit evidence
+- [ ] C: log-transform target, QuantileTransformer option
+- [ ] B + A: test proving LLM text cannot bypass a failed deterministic gate (NFR-003)
 
 ### Sprint 4: Hardening (Nov 16 to Nov 29, Thanksgiving week is light)
-- ELI5 summary, artifact bundle with digests, failure classification (FR-021, FR-023)
-- Leakage test, reproducibility test (two identical runs), no-secrets-in-logs test
-- HPC run if access is granted
+- [ ] ELI5 summary, artifact bundle with digests, failure classification (FR-021, FR-023)
+- [ ] Leakage test, reproducibility test (two identical runs), no-secrets-in-logs test (NFR-006, #24)
+- [ ] HPC run if access is granted
 
 ### Sprint 5: Delivery (Nov 30 to Dec 11)
-- Docs freeze: every component doc reflects real behavior, worked example in README
-- Acceptance run: `mise run setup / test / lint / demo` on a clean machine
-- Final presentation and handoff
+- [ ] Docs freeze: every component doc reflects real behavior, worked example in README
+- [ ] Acceptance run: `mise run setup / test / lint / demo` on a clean machine
+- [ ] Final presentation and handoff
 
 ## Integration contracts
 
