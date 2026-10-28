@@ -36,7 +36,7 @@ PM responsibilities:
 | A. LLM prompts & 4 supervisors | Bellarose (@BellaroseJardin) | TBD | pydantic-ai, plan generation, critique gates |
 | B. pydantic-graph state machine + contracts | Isak | TBD | nodes, transitions, retries, ask_user, `models.py` |
 | C. scikit-learn ML tools | Kyle (@kyle-bertrand), confirmed | Spencer | EDA, preprocessing, fitting, CV, metrics |
-| D. Memory, JSONL, compaction | Spencer | TBD | event log, snapshots, resume, compaction |
+| D. Memory, JSONL, compaction | Spencer (@spencerpcode-cmd), confirmed | Shawdy | event log, snapshots, resume, compaction |
 | E. CLI, Kaggle, harness, E2E tests, repo infra | Shawdy | TBD | integration lead for the code |
 
 Backups review the owner's PRs and could pick up the work. Suggested rotation:
@@ -74,6 +74,7 @@ Goal: everyone can build, test, and open a PR. Roles picked. Biggest unknowns sp
 - [ ] C: pick the car dataset; does a plain sklearn pipeline run under 3 min on a laptop?
   (in progress: fixture run takes 0.4 s, full dataset not picked yet, see spike 0001)
 - [ ] D: what does a JSONL log for one fake run look like, and how many tokens is it?
+  (in progress: minimal 8-event run measured, multi-iteration run next sprint, see `docs/spikes/0001-sprint0-feasibility.md`)
 - [ ] E (Shawdy): Kaggle API download works on Windows and Mac; FastMCP hello-world
 
 Spike results decide whether Sprint 1 goes as written.
