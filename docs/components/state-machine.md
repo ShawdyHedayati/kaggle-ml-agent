@@ -60,6 +60,7 @@ stateDiagram-v2
 - pydantic-graph version (2.56.0) is required
 
 ## Tests
+None yet. Nodes get unit tests as they're implemented.
 
 ## Known limitations
 GraphTaskRequest/override_next are internal APIs which could break on upgrade.
