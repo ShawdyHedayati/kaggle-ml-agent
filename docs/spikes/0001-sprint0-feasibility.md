@@ -10,15 +10,42 @@ headings below. Real results only: commands run, versions, numbers, what broke.
 
 ## Area A: LLM access and structured output (Bellarose)
 
+- Issue: #3
+- Date: 2026-10-14
+- Timebox: Sprint 0
+
 ### Questions
 - Which LLMs can we actually reach? (Ollama locally, sponsor key, HPC)
 - Can a small model return a valid typed plan reliably (how many out of 10)?
+- Can a small local model return structured output we can rely on, and is what it
+  returns any good?
 
 ### What we tried
+- Models: `llama3.1:8b` and `qwen2.5:7b`, 4-bit, run locally through Ollama.
+- 20 plans generated per model.
+- Compared two pydantic-ai output modes: tool calling and `NativeOutput`.
+- Gave the model a plan seeded with five deliberate errors and asked it to review it.
 
 ### Results
+All figures below are for `llama3.1:8b`. `qwen2.5:7b` was also run; its numbers are
+not reported here.
+
+- Tool calling gave 3 of 20 parseable plans. `NativeOutput` gave 20 of 20 and was
+  roughly twice as fast.
+- The important result: of the 20 plans that parsed, 15 chose plain `KFold` on a
+  classification target where only 11% of rows were positive. All 15 were
+  schema-valid.
+- The model approved the plan seeded with five deliberate errors.
 
 ### Recommendation
+A schema checks the shape of an answer, not its quality, and the model cannot
+reliably review its own output.
+
+This is why every supervisor gate runs deterministic Python checks before the LLM
+critique, and why a failed deterministic check cannot be overturned by the critique.
+
+Gate rule from this spike: the stratification check in `review_plan`, which fires
+when the task is classification and the minority class is under 20% of rows.
 
 ---
 
@@ -156,11 +183,59 @@ What the numbers show:
 - What was needed to make snapshot save/restore work (node serialization)?
 
 ### What we tried
+- `experiments/1D-fake-jsonl-run.py`: a standard-library script that writes a fake run
+  of 8 events to `execution_memory.jsonl`, one JSON object per line. Each event has the
+  same fields as `Event` in `agents/models.py`: `schema_version`, `run_id`, `ts`,
+  `stage`, `kind`, `payload`.
+- Every stage from `ingest` to `persist` once, one model, plan and result accepted first try, no retries. Payload values are made up.
+- Tokens estimated as characters ÷ 4, the rule of thumb from OpenAI's token docs
+  (https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens).
+  No tokenizer library was used.
 
 ### Results
+ - Example event:
+
+```json
+{"schema_version":"0.1","run_id":"test-run-001","ts":"2026-10-15T05:42:56.965408Z","stage":"ingest","kind":"transition","payload":{"to":"profile","rows":500,"cols":9}}
+```
+
+| Measure | Value |
+| -- | -- |
+| Events | 8 |
+| Characters | 1,371 |
+| Estimated tokens | 342 |
+| Tokens per event | 42 |
+
+- About three-quarters of each line is fixed overhead (field names, `run_id`,
+  timestamp, punctuation) that repeats on every event, so log size grows mainly with
+  the number of events.
+
+**Realistic run estimate (assumptions, not measured):**
+
+| Per iteration | Events | Assumption |
+| -- | -- | -- |
+| Stage transitions | ~6 | plan → review_plan → prepare_and_search → evaluate → review_result |
+| Supervisor reviews | ~3 | plan, pre-execution, outcome gates; ~100 tokens each (evidence lists) |
+| Tool calls | ~3 | 3 candidate models in `search_and_fit` |
+| CV fold metrics | ~15 | 3 models × 5 folds, if each fold is logged |
+| Retries / warnings | ~2 | |
+| **Total** | **~29** | ~1,400 tokens per iteration |
+
+- Setup (ingest, profile, frame_task) + persist: ~8 events, ~340 tokens.
+- 3 iterations (default `max_iterations`): ~95 events, ~4,600 tokens.
+- 10 iterations (the max): ~300 events, ~14,500 tokens. Crosses 8k around iteration 6.
 
 ### Recommendation
+- The log is fed to the LLM supervisors, so size matters. A minimal run is ~350
+  tokens, a realistic 3-iteration run ~4,600, and a 10-iteration run would pass 8k,
+  so compaction is needed for longer runs.
 
+- Pydantic models (like `WorkflowState`) already serialize with `model_dump_json` / `model_validate_json`. The gap is pydantic-graph nodes, which are dataclasses and
+  can't be JSON-encoded directly. I was recommended to observe Isak's `experiments/1B-pydantic-graph-hello.py` which solves this by saving the node id + `asdict(node)` and rebuilding from a `NODES` dict, and to read that before building `node_registry.py`.
+
+- Next: extend `experiments/1D-fake-jsonl-run.py` to generate a multi-iteration run
+  (revise loop, CV fold events, supervisor reviews with evidence lists) and replace
+  the estimate above with measured numbers.
 ---
 
 ## Area E: Kaggle download and FastMCP (Shawdy)

@@ -1,7 +1,8 @@
 """LLM planning via pydantic-ai, plus a fixed offline planner.
 
 Owner: Area A (Bellarose).
-Requirements: FR-2.1, FR-2.2, FR-006, NFR-003, NFR-008 (offline mode).
+Requirements: FR-2.1, FR-2.2, FR-006, NFR-003, NFR-008 (offline mode),
+NFR-2 (backoff, not implemented).
 
 The planner returns typed plan objects only. It never fits models or edits data.
 `provider="none"` must return a fixed deterministic plan so tests and demos run offline.
@@ -28,8 +29,8 @@ from .models import RunConfig, TaskType
 class ProfileInput(BaseModel):
     """The part of the dataset profile the planner needs.
 
-    TODO: swap for Kyle's DatasetProfile once ml_tools lands. Field names are
-    my guess at what it'll have.
+    Kyle's DatasetProfile uses the same field names. n_classes isn't on it
+    directly, it's len(target.class_fractions).
     """
 
     target_column: str
@@ -38,7 +39,30 @@ class ProfileInput(BaseModel):
     categorical_columns: list[str]
     n_rows: int
     minority_class_fraction: float | None = None
+    n_classes: int | None = None
     has_missing_values: bool = False
+
+
+# Minority share that counts as imbalanced with two classes. Tommy OK'd it on 10/27.
+# Scaled for more classes, so 10 classes trips at 4%.
+IMBALANCE_THRESHOLD = 0.20
+
+
+def is_imbalanced(profile: ProfileInput) -> bool:
+    """Whether the smallest class is under the imbalance line.
+
+    Args:
+        profile: The dataset profile.
+
+    Returns:
+        True on a classification task whose minority class is under the line.
+        False on regression or when the class balance isn't known.
+    """
+    fraction = profile.minority_class_fraction
+    if profile.task_type is not TaskType.CLASSIFICATION or fraction is None:
+        return False
+    n_classes = profile.n_classes if profile.n_classes and profile.n_classes > 2 else 2
+    return fraction < IMBALANCE_THRESHOLD * 2 / n_classes
 
 
 def _candidates_for(task: TaskType) -> list[CandidateModel]:
@@ -98,7 +122,8 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
     baseline: Baseline
     if is_classification:
         strategy = "StratifiedKFold"
-        scoring = ["accuracy", "f1_macro"]
+        # The first metric picks the winner, so F1 goes first when imbalanced.
+        scoring = ["f1_macro", "accuracy"] if is_imbalanced(profile) else ["accuracy", "f1_macro"]
         baseline = "DummyClassifier"
     else:
         strategy = "KFold"
