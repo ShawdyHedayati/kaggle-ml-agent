@@ -6,16 +6,16 @@
 *                                               @ShawdyHedayati @BellaroseJardin
 
 # Area A: LLM prompts & supervisors (Bellarose)
-/src/kaggle_ml_agent/agents/supervisors.py      @BellaroseJardin @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/plan_generator.py   @BellaroseJardin @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/llm_models.py       @BellaroseJardin @ISAK_HANDLE
-/src/kaggle_ml_agent/agents/prompts/            @BellaroseJardin @ISAK_HANDLE
-/docs/components/llm-supervisors.md             @BellaroseJardin @ISAK_HANDLE
+/src/kaggle_ml_agent/agents/supervisors.py      @BellaroseJardin @sakerogrejer
+/src/kaggle_ml_agent/agents/plan_generator.py   @BellaroseJardin @sakerogrejer
+/src/kaggle_ml_agent/agents/llm_models.py       @BellaroseJardin @sakerogrejer
+/src/kaggle_ml_agent/agents/prompts/            @BellaroseJardin @sakerogrejer
+/docs/components/llm-supervisors.md             @BellaroseJardin @sakerogrejer
 
 # Area B: pydantic-graph state machine + shared contracts (Isak)
-/src/kaggle_ml_agent/agents/workflow_graph.py   @ISAK_HANDLE @kyle-bertrand
-/src/kaggle_ml_agent/agents/models.py           @ISAK_HANDLE @kyle-bertrand @ShawdyHedayati
-/docs/components/state-machine.md               @ISAK_HANDLE @kyle-bertrand
+/src/kaggle_ml_agent/agents/workflow_graph.py   @sakerogrejer @kyle-bertrand
+/src/kaggle_ml_agent/agents/models.py           @sakerogrejer @kyle-bertrand @ShawdyHedayati
+/docs/components/state-machine.md               @sakerogrejer @kyle-bertrand
 
 # Area C: scikit-learn ML tools (Kyle)
 /src/kaggle_ml_agent/ml_tools/                  @kyle-bertrand @spencerpcode-cmd
@@ -36,7 +36,7 @@
 /docs/spikes/                                   @ShawdyHedayati @BellaroseJardin
 
 # Dependencies and plan/process (PM)
-/pyproject.toml                                 @ShawdyHedayati @ISAK_HANDLE
+/pyproject.toml                                 @ShawdyHedayati @sakerogrejer
 /docs/PLAN.md                                   @ShawdyHedayati @BellaroseJardin
 /docs/scope.md                                  @ShawdyHedayati @BellaroseJardin
 /docs/process/                                  @ShawdyHedayati @BellaroseJardin
