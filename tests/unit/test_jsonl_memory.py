@@ -150,6 +150,15 @@ def test_line_without_seq_is_corrupt(store, tmp_path):
         list(store.read("r1"))
 
 
+@pytest.mark.parametrize("bad_seq", ['"abc"', "1.5", "-1", "true", "null"])
+def test_non_integer_seq_is_corrupt(store, tmp_path, bad_seq):
+    store.create_run("r1")
+    event_fields = _event("r1").model_dump_json()[1:]
+    (tmp_path / "r1" / EVENTS_FILE).write_text(f'{{"seq":{bad_seq},{event_fields}\n')
+    with pytest.raises(CorruptLogError):
+        list(store.read("r1"))
+
+
 def test_snapshot_roundtrip(store):
     store.create_run("r1")
     store.append_event(_event("r1"))

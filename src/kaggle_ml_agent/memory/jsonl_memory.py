@@ -308,7 +308,11 @@ class JsonlRunStore:
         torn = not line.endswith("\n")
         try:
             record = json.loads(line)
-            return StoredEvent(seq=record.pop("seq"), event=Event.model_validate(record))
+            seq = record.pop("seq")
+            # bool is a subclass of int in Python, so reject it explicitly.
+            if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+                raise ValueError(f"seq must be a non-negative integer, got {seq!r}")
+            return StoredEvent(seq=seq, event=Event.model_validate(record))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             if torn:
                 return None

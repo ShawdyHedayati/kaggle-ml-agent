@@ -79,7 +79,7 @@ On disk, each run is one folder:
 | What goes wrong | How it is detected | What the caller sees |
 | -- | -- | -- |
 | Crash mid-append leaves a partial last line | Last line has no trailing newline | `read` skips it. On the next append to that run, a fragment that is not valid JSON is truncated (the write was never acknowledged); valid JSON just gets its newline back |
-| A malformed line anywhere else | JSON or `Event` validation fails, or `seq` is missing | `CorruptLogError` naming the file and line number |
+| A malformed line anywhere else | JSON or `Event` validation fails, or `seq` is missing or not a non-negative integer | `CorruptLogError` naming the file and line number |
 | Crash mid-snapshot | Write goes to `scratchpad.json.tmp` first | Previous snapshot is still intact |
 | Appending or snapshotting a run that was never created | No event log for that `run_id` | `FileNotFoundError` |
 | `create_run` with an existing id | Run folder exists | `FileExistsError` |
@@ -92,11 +92,12 @@ On disk, each run is one folder:
 - No flags or environment variables. Standard library only; no new dependencies.
 
 ## Tests
-`tests/unit/test_jsonl_memory.py` (22 tests) proves:
+`tests/unit/test_jsonl_memory.py` (27 tests) proves:
 - it satisfies `RunStore`; `create_run`, `open_run`, and `list_runs` behave as documented
 - `seq` is sequential, written into each line, and continues from disk in a fresh store
 - `after_seq` filtering works
-- a torn final line is skipped and repaired on the next append; mid-file corruption raises
+- a torn final line is skipped and repaired on the next append; mid-file corruption and
+  a non-integer `seq` raise `CorruptLogError`
 - snapshots round-trip `WorkflowState` and pending tasks, replace the previous one, and
   leave no temp file
 
@@ -117,3 +118,4 @@ On disk, each run is one folder:
 - 2026-10-14: Updated Purpose, Requirements, and added planned Public interface
 - 2026-10-25: implemented `JsonlRunStore`; documented interface, behavior, failure modes, and tests
 - 2026-10-26: added ADR 0004 (store-assigned `seq`) and a store demo script in `experiments/`
+- 2026-10-29: `_parse` rejects a `seq` that is not a non-negative integer (review on #17)
