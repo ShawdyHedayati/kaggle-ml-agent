@@ -1,8 +1,8 @@
 # 0004: The run store assigns event sequence numbers
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-10-26
-- Deciders: Spencer (Area D); needs review from Isak (Area B, contracts owner)
+- Deciders: Spencer (Area D), Isak (Area B, contracts owner)
 - Requirements: FR-018, FR-019, NFR-005
 
 ## Context
