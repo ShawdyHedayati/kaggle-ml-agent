@@ -68,7 +68,9 @@ Deterministic checks, all collected before a verdict:
 6. `split.random_state` equals `config.seed`.
 7. Scoring fits the task: regression needs an MAE/MSE/RMSE metric and `r2`;
    classification needs `accuracy` and an F1 variant. On imbalanced data the first
-   metric has to be an F1 variant or ROC-AUC.
+   metric has to be an F1 variant or ROC-AUC. On classification the first metric also has
+   to be one Area C's `evaluate` reports (`COMPARABLE_METRICS`), since the outcome gate
+   compares on it.
 
 No findings: `ACCEPT`. Findings with `iteration < config.max_iterations`: `REVISE`.
 Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidence line.
@@ -95,7 +97,9 @@ collected before a verdict:
    `unavailable_reason` (FR-014).
 6. The best candidate beats the baseline on the compare metric: `r2` for regression,
    and for classification the plan's first `cv.scoring` metric (`f1_macro` on
-   imbalanced data). A tie counts as not beating it.
+   imbalanced data). A tie counts as not beating it. Every compare metric is higher is
+   better. If a plan reaches the gate with a classification metric `evaluate` doesn't
+   report, like `neg_log_loss`, the gate returns `REVISE` instead of comparing on it.
 7. Regression only: the best candidate's test `r2` is not below 0 (FR-6.1).
 8. The best candidate's CV std on the compare metric is at most `FOLD_STD_LIMIT`
    (0.10). Skipped if the search didn't score that metric.
@@ -150,3 +154,4 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-10-25: outcome gate and `EvaluationInput`
 - 2026-10-27: sponsor feedback: F1 first on imbalanced data, multi-class imbalance line,
   fold-stability check in the outcome gate
+- 2026-10-30: compare metric has to be one Area C reports (#22)
