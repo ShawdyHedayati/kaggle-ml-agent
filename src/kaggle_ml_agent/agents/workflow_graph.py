@@ -77,11 +77,15 @@ class WorkflowNode(BaseNode[WorkflowState, GraphDeps, WorkflowState]):
         return cls.name
 
     def enter(self, ctx: Ctx) -> None:
-        """Record the move into this node as an Event and in the state history."""
+        """Record the move into this node as an Event and in the state history.
+
+        ``current_stage`` is updated first, so the transition event's ``stage`` is the
+        stage being entered, like every other event.
+        """
         state = ctx.state
         previous = state.state_history[-1]["stage"] if state.state_history else None
-        _emit(ctx, kind="transition", payload={"from": previous, "to": self.name})
         state.current_stage = self.name
+        _emit(ctx, kind="transition", payload={"from": previous, "to": self.name})
         state.state_history.append({"stage": self.name, "iteration": state.current_iteration})
 
 
@@ -157,7 +161,8 @@ class AskUser(WorkflowNode):
     run is resumed with an answer. Resume is not implemented yet.
 
     Attributes:
-        question: What to ask the user. Saved with the snapshot.
+        question: What to ask the user. Not persisted yet: the snapshot holds only
+            ``WorkflowState``, which has no field for it (planned for Sprint 2).
     """
 
     name: ClassVar[str] = "ask_user"
@@ -239,16 +244,14 @@ class ReviewResult(WorkflowNode):
 
 @dataclass
 class Persist(WorkflowNode):
-    """Mark the run completed and save the final snapshot."""
+    """Mark the run completed. ``run_workflow`` saves the final snapshot."""
 
     name: ClassVar[str] = "persist"
 
     async def run(self, ctx: Ctx) -> End[WorkflowState]:
         """End the run as completed."""
         self.enter(ctx)
-        end = _finish(ctx.state, RunOutcome.COMPLETED)
-        ctx.deps.store.save_snapshot(ctx.state)
-        return end
+        return _finish(ctx.state, RunOutcome.COMPLETED)
 
 
 _NODES: tuple[type[WorkflowNode], ...] = (
@@ -291,6 +294,8 @@ async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
 
     The run pauses before ``ask_user`` executes: it saves a snapshot, sets
     ``current_stage`` to ``"ask_user"``, and returns with ``outcome`` still ``None``.
+    Otherwise it saves one final snapshot when the graph ends, so every terminal
+    outcome (completed or rejected) is on disk.
 
     Args:
         state: Fresh state for this run. Updated in place.
@@ -308,6 +313,7 @@ async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
                 state.current_stage = AskUser.name
                 deps.store.save_snapshot(state)
                 return state
+    deps.store.save_snapshot(state)
     return state
 
 

@@ -52,6 +52,7 @@ def test_happy_path_visits_every_stage_in_order():
 
     assert state.outcome is RunOutcome.COMPLETED
     assert tuple(store.stages()) == NODE_ORDER
+    assert len(store.snapshots) == 1
     assert store.snapshots[-1].outcome is RunOutcome.COMPLETED
 
 
@@ -61,6 +62,15 @@ def test_events_carry_run_identity():
 
     assert store.events
     assert all(e.run_id == state.run_id and e.schema_version for e in store.events)
+
+
+def test_transition_events_use_the_stage_entered():
+    store = InMemoryStore()
+    run_workflow_sync(make_state(), GraphDeps(store=store))
+
+    transitions = [e for e in store.events if e.kind == "transition"]
+    assert all(e.stage == e.payload["to"] for e in transitions)
+    assert transitions[0].payload["from"] is None
 
 
 def test_missing_target_pauses_before_ask_user():
@@ -81,6 +91,7 @@ def test_plan_revisions_are_bounded():
     assert state.outcome is RunOutcome.REJECTED
     assert store.stages().count("plan") == 3
     assert "prepare_and_search" not in store.stages()
+    assert store.snapshots[-1].outcome is RunOutcome.REJECTED
 
 
 def test_plan_reject_ends_immediately():
@@ -90,6 +101,7 @@ def test_plan_reject_ends_immediately():
 
     assert state.outcome is RunOutcome.REJECTED
     assert store.stages().count("plan") == 1
+    assert store.snapshots[-1].outcome is RunOutcome.REJECTED
 
 
 def test_result_revise_replans_then_completes():
@@ -107,3 +119,25 @@ def test_render_shows_every_node():
     diagram = render_graph()
     for name in (*NODE_ORDER, "ask_user"):
         assert name in diagram
+
+
+def test_result_revisions_are_bounded():
+    store = InMemoryStore()
+    deps = GraphDeps(store=store, result_gate=scripted(Decision.REVISE))
+    state = run_workflow_sync(make_state(max_iterations=3), deps)
+
+    assert state.outcome is RunOutcome.REJECTED
+    assert store.stages().count("evaluate") == 3
+    assert "persist" not in store.stages()
+    assert store.snapshots[-1].outcome is RunOutcome.REJECTED
+
+
+def test_result_reject_ends_without_persist():
+    store = InMemoryStore()
+    deps = GraphDeps(store=store, result_gate=scripted(Decision.REJECT))
+    state = run_workflow_sync(make_state(), deps)
+
+    assert state.outcome is RunOutcome.REJECTED
+    assert store.stages()[-1] == "review_result"
+    assert "persist" not in store.stages()
+    assert store.snapshots[-1].outcome is RunOutcome.REJECTED
