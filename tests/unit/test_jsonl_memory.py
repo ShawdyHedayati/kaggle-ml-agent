@@ -9,7 +9,7 @@ from kaggle_ml_agent.memory.jsonl_memory import (
     CorruptLogError,
     JsonlRunStore,
 )
-from kaggle_ml_agent.memory.repository import RunStore
+from kaggle_ml_agent.memory.repository import RunStore, StoredEvent
 
 
 @pytest.fixture
@@ -25,6 +25,20 @@ def _event(run_id, stage="ingest", kind="transition"):
 def test_satisfies_run_store_protocol(store):
     run_store: RunStore = store
     assert run_store is store
+
+
+def test_full_run_through_run_store_protocol(store):
+    # Only uses RunStore methods, the way the graph and harness will.
+    run_store: RunStore = store
+    run_id = run_store.create_run("r1")
+    run_store.append_event(_event(run_id))
+    state = WorkflowState(run_id=run_id, config=RunConfig(dataset="x.csv"))
+    pending = [{"node_id": "Plan"}]
+    run_store.save_snapshot(state, pending)
+    assert run_store.open_run(run_id) == run_id
+    assert isinstance(next(run_store.read(run_id)), StoredEvent)
+    assert run_store.load_snapshot(run_id) == state
+    assert run_store.load_pending(run_id) == pending
 
 
 def test_create_run_makes_empty_log(store, tmp_path):
