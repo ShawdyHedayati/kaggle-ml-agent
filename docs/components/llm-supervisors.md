@@ -1,10 +1,11 @@
 # LLM Prompts & Supervisors
 
 - Owner: Area A (Bellarose)
-- Status: Partial. Offline planner, plan gate, pre-execution gate, and outcome gate are
-  implemented. The live LLM planner and final-answer gate are not implemented.
+- Status: Partial. Offline planner, live planner, plan gate, pre-execution gate, and
+  outcome gate are implemented. The final-answer gate is not implemented, and the live
+  planner can't build a model from `--provider` yet.
 - Requirements: FR-2.1, FR-2.2, FR-005, FR-006, FR-007, FR-008, FR-010, FR-011, FR-012,
-  FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008, NFR-2 (backoff, not implemented)
+  FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008, NFR-2
 
 ## Purpose
 Produce a typed `ExecutionPlan` for a run and check it with deterministic supervisor
@@ -18,7 +19,11 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `ProfileInput` | pydantic model (`agents/plan_generator.py`) | The planner's view of the dataset profile. Same field names as Area C's `DatasetProfile`, plus `n_classes`. |
 | `is_imbalanced` | `(profile: ProfileInput) -> bool` | Whether the minority class is under the imbalance line, scaled for multi-class. |
 | `offline_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | Fixed rules, deterministic. |
-| `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError`. |
+| `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError` pointing at `agenerate_plan`. |
+| `agenerate_plan` | `async (profile, config, feedback=None, model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
+| `live_plan` | `async (profile, config, model, feedback=None) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
+| `build_plan_prompt` | `(profile, config, feedback=None) -> str` | The user prompt: profile facts and any reviewer feedback. |
+| `with_backoff` | `async (call, *, max_attempts=4, base_delay=1.0) -> T` | NFR-2 retry with exponential backoff. |
 | `review_plan` | `(plan, profile, config, iteration=0) -> SupervisorReview` | Plan gate (FR-008). |
 | `review_pre_execution` | `(dataset_path, plan) -> SupervisorReview` | Pre-execution gate. Reads the CSV header only. |
 | `EvaluationInput` | pydantic model (`agents/supervisors.py`) | Stand-in for Area C's `EvaluationReport`, same field names. Holds `MetricInput` and `CVScoreInput`. |
@@ -53,6 +58,20 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
 - `n_splits` is 5 when the profile has at least 1000 rows, otherwise 3. The 1000-row
   cutoff is a team choice, not from the requirements.
 - `split.random_state` is copied from `RunConfig.seed`; `test_size` is 0.2.
+
+### Live planner (`live_plan`)
+- A pydantic-ai `Agent` with `NativeOutput(ExecutionPlan)` and the instructions in
+  `prompts/plan.md`. `NativeOutput` because the Sprint 0 spike got 20/20 parseable plans
+  with it and 3/20 with tool calling on `llama3.1:8b`.
+- The prompt has the profile facts only: task, target, row count, column names, missing
+  values, seed, and for classification the class count and smallest class share. No
+  dataset rows go to the model. Wide datasets show the first 40 columns of each kind.
+- If the plan gate sent the last plan back, its evidence and recommendations go in the
+  prompt, so the model fixes what the gate found instead of starting over.
+- A reply that doesn't match the schema is retried by pydantic-ai, up to 2 times.
+- Provider errors go through `with_backoff`: 408, 429 and 5xx responses and connection
+  errors are retried after 1s, 2s, then 4s. Any other HTTP error fails straight away.
+- The plan is a proposal. It still goes through `review_plan` like an offline plan.
 
 ### Plan gate (`review_plan`)
 Deterministic checks, all collected before a verdict:
@@ -113,10 +132,16 @@ spent, the same as the plan gate.
 | Plan violates the schema | `pydantic.ValidationError` from `ExecutionPlan` |
 | Plan fails a gate check | `SupervisorReview` with `REVISE` or `REJECT` and evidence |
 | Results fail the outcome gate | `SupervisorReview` with `REVISE` or `REJECT` and evidence |
-| Live provider requested | `NotImplementedError` from `generate_plan` |
+| Live provider requested from `generate_plan` | `NotImplementedError`; use `agenerate_plan` |
+| Live provider with no model passed | `NotImplementedError` from `agenerate_plan` |
+| Provider keeps failing | The last `ModelAPIError`, after 4 tries |
+| Model can't produce a valid plan | `UnexpectedModelBehavior` from pydantic-ai |
 
 ## Configuration
-- `RunConfig.provider`: only `"none"` works.
+- `RunConfig.provider`: `"none"` runs offline. Anything else needs a model passed to
+  `agenerate_plan`.
+- `MAX_ATTEMPTS` (4), `BASE_DELAY_SECONDS` (1.0), `RETRY_STATUS` in `plan_generator.py`:
+  backoff settings.
 - `RunConfig.seed`: copied into the plan and checked by the plan gate.
 - `RunConfig.max_iterations`: revision budget for the plan gate and the outcome gate.
 - `IMBALANCE_THRESHOLD` in `plan_generator.py` (re-exported from `supervisors.py`): 0.20
@@ -133,9 +158,15 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   both directions) and the pre-execution gate cases, including a CSV with a BOM.
 - `tests/unit/test_outcome_gate.py`: each outcome-gate check, the revision budget, and a
   report shaped like Area C's `EvaluationReport`.
+- `tests/unit/test_live_planner.py`: the live planner against pydantic-ai's
+  `FunctionModel`: parsing, feedback in the prompt, schema retries, backoff timing, no
+  retry on a 400, and `provider="none"` never calling the model.
 
 ## Known limitations
-- Live LLM planning (pydantic-ai) and retry backoff are not implemented.
+- The live planner needs a model passed in. Building one from `--provider` (for Ollama,
+  locally or on the HPC) needs the `openai` extra for pydantic-ai, which is a
+  `pyproject.toml` change and comes in its own PR.
+- There's no test against a real model yet.
 - The `final_answer` gate is not implemented.
 - No train-vs-test check yet. The sponsor suggested using one only to make the
   agent try heavier regularization, not to fail a run. Area C's results don't include
@@ -150,3 +181,4 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-10-25: outcome gate and `EvaluationInput`
 - 2026-10-27: sponsor feedback: F1 first on imbalanced data, multi-class imbalance line,
   fold-stability check in the outcome gate
+- 2026-11-10: live planner with reviewer feedback in the prompt, and backoff (NFR-2)
