@@ -2,7 +2,7 @@
 
 Owner: Area A (Bellarose).
 Requirements: FR-2.1, FR-2.2, FR-006, NFR-003, NFR-008 (offline mode),
-NFR-2 (backoff, not implemented).
+NFR-2 (backoff).
 
 The planner returns typed plan objects only. It never fits models or edits data.
 `provider="none"` must return a fixed deterministic plan so tests and demos run offline.
@@ -10,7 +10,14 @@ The planner returns typed plan objects only. It never fits models or edits data.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
 from pydantic import BaseModel
+from pydantic_ai import Agent, NativeOutput
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
+from pydantic_ai.models import Model
 
 from .llm_models import (
     NEEDS_SCALING,
@@ -23,7 +30,7 @@ from .llm_models import (
     SplitPolicy,
     TaskFraming,
 )
-from .models import RunConfig, TaskType
+from .models import RunConfig, SupervisorReview, TaskType
 
 
 class ProfileInput(BaseModel):
@@ -162,11 +169,193 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
     )
 
 
+PLAN_PROMPT = (Path(__file__).parent / "prompts" / "plan.md").read_text(encoding="utf-8")
+
+# NFR-2. Rate limits and server errors are worth waiting out, a bad request isn't.
+RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+MAX_ATTEMPTS = 4
+BASE_DELAY_SECONDS = 1.0
+
+# Small models lose track of long prompts, so wide datasets get a short column list.
+MAX_COLUMNS_SHOWN = 40
+
+
+def _is_transient(exc: ModelAPIError) -> bool:
+    # A plain ModelAPIError is a connection problem, which is worth retrying too.
+    if isinstance(exc, ModelHTTPError):
+        return exc.status_code in RETRY_STATUS
+    return True
+
+
+async def with_backoff[T](
+    call: Callable[[], Awaitable[T]],
+    *,
+    max_attempts: int = MAX_ATTEMPTS,
+    base_delay: float = BASE_DELAY_SECONDS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> T:
+    """Run a model call, waiting 1s, 2s, 4s... between tries on transient errors.
+
+    Args:
+        call: The model call.
+        max_attempts: Total tries, including the first.
+        base_delay: Wait before the second try, in seconds. Doubles each time.
+        sleep: Injected so tests don't wait.
+
+    Returns:
+        Whatever the call returns.
+
+    Raises:
+        ModelAPIError: Straight away for a non-transient error, or the last
+            transient one once the attempts are used up.
+    """
+    attempt = 1
+    while True:
+        try:
+            return await call()
+        except ModelAPIError as exc:
+            # Out of tries, or an error that won't fix itself: let the caller see it.
+            if attempt >= max_attempts or not _is_transient(exc):
+                raise
+            # 1s, 2s, 4s... so a rate limit has time to reset.
+            await sleep(base_delay * 2 ** (attempt - 1))
+            attempt += 1
+
+
+def _columns(names: list[str]) -> str:
+    if not names:
+        return "none"
+    shown = ", ".join(names[:MAX_COLUMNS_SHOWN])
+    extra = len(names) - MAX_COLUMNS_SHOWN
+    return f"{shown} and {extra} more" if extra > 0 else shown
+
+
+def build_plan_prompt(
+    profile: ProfileInput,
+    config: RunConfig,
+    feedback: SupervisorReview | None = None,
+) -> str:
+    """Write the dataset facts, and any reviewer feedback, as the planner's prompt.
+
+    Only the profile goes in, never dataset rows.
+
+    Args:
+        profile: The dataset profile.
+        config: The run config, for the seed.
+        feedback: The plan gate's review of the last plan, if it sent one back.
+
+    Returns:
+        The user prompt.
+    """
+    lines = [
+        f"Task: {profile.task_type.value}",
+        f"Target column: {profile.target_column}",
+        f"Rows: {profile.n_rows}",
+        f"Numeric columns: {_columns(profile.numeric_columns)}",
+        f"Categorical columns: {_columns(profile.categorical_columns)}",
+        f"Missing values: {'yes' if profile.has_missing_values else 'no'}",
+        f"Random seed: {config.seed}",
+    ]
+    # Class balance is what the Sprint 0 spike models got wrong, so spell it out.
+    if profile.task_type is TaskType.CLASSIFICATION:
+        if profile.n_classes:
+            lines.append(f"Classes: {profile.n_classes}")
+        if profile.minority_class_fraction is not None:
+            lines.append(f"Smallest class: {profile.minority_class_fraction:.0%} of rows")
+
+    # Tommy's point: tell the model what the gate found and let it fix the plan.
+    if feedback is not None and feedback.evidence:
+        lines += ["", "A reviewer sent back your last plan. What they found:"]
+        lines += [f"- {e}" for e in feedback.evidence]
+        if feedback.recommendations:
+            lines += ["What they suggest:"]
+            lines += [f"- {r}" for r in feedback.recommendations]
+    return "\n".join(lines)
+
+
+async def live_plan(
+    profile: ProfileInput,
+    config: RunConfig,
+    model: Model | str,
+    feedback: SupervisorReview | None = None,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> ExecutionPlan:
+    """Ask a model for a plan. The plan gate still decides if it's any good.
+
+    NativeOutput because the Sprint 0 spike got 20/20 parseable plans with it and
+    3/20 with tool calling on llama3.1:8b. Async because the graph nodes are.
+
+    Args:
+        profile: The dataset profile.
+        config: The run config.
+        model: A pydantic-ai model or model name.
+        feedback: The plan gate's review of the last plan, if any.
+        sleep: Passed to `with_backoff`.
+
+    Returns:
+        A schema-valid plan.
+
+    Raises:
+        ModelAPIError: If the provider keeps failing (see `with_backoff`).
+        UnexpectedModelBehavior: If the model can't produce a valid plan after
+            pydantic-ai's own retries.
+    """
+    # retries=2 is pydantic-ai re-asking when the reply doesn't fit the schema.
+    # Provider errors are a different thing and go through with_backoff.
+    agent = Agent(
+        model,
+        output_type=NativeOutput(ExecutionPlan),
+        instructions=PLAN_PROMPT,
+        retries=2,
+    )
+    prompt = build_plan_prompt(profile, config, feedback)
+
+    async def ask() -> ExecutionPlan:
+        return (await agent.run(prompt)).output
+
+    return await with_backoff(ask, sleep=sleep)
+
+
 def generate_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
-    """Entry point the graph calls. Only the offline path works right now."""
+    """Entry point for offline runs. The graph uses `agenerate_plan`."""
     if config.provider == "none":
         return offline_plan(profile, config)
     raise NotImplementedError(
-        f"Live planner for provider={config.provider!r} lands in Sprint 3. "
-        "Use provider='none' until then."
+        f"Live planning for provider={config.provider!r} is async. "
+        "Use agenerate_plan, or provider='none'."
     )
+
+
+async def agenerate_plan(
+    profile: ProfileInput,
+    config: RunConfig,
+    feedback: SupervisorReview | None = None,
+    model: Model | str | None = None,
+) -> ExecutionPlan:
+    """Entry point the graph's Plan node awaits.
+
+    `provider="none"` always uses the offline planner. Otherwise pass a model;
+    building one from `config.provider` isn't wired up yet.
+
+    Args:
+        profile: The dataset profile.
+        config: The run config.
+        feedback: The plan gate's review of the last plan, if it sent one back.
+        model: A pydantic-ai model or model name for the live planner.
+
+    Returns:
+        A schema-valid plan.
+
+    Raises:
+        NotImplementedError: For a live provider with no model passed in.
+    """
+    # Offline wins even if a model is passed, so tests and the demo never need a network.
+    if config.provider == "none":
+        return offline_plan(profile, config)
+    if model is None:
+        raise NotImplementedError(
+            f"Building a model for provider={config.provider!r} isn't wired up yet. "
+            "Pass model= or use provider='none'."
+        )
+    return await live_plan(profile, config, model, feedback)
