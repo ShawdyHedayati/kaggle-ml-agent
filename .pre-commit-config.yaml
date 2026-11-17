@@ -51,3 +51,11 @@ repos:
         entry: "Datasets / run state must not be committed:"
         files: '\.(csv|parquet|zip|jsonl|sqlite|db|pkl|joblib)$|scratchpad\.json$|kaggle\.json$'
         exclude: '^tests/fixtures/'
+
+      # NFR-006: .env is gitignored, but `git add -f` would bypass that.
+      - id: block-env-files
+        name: Block .env files (secrets go in .env locally, never in git)
+        language: fail
+        entry: ".env files must not be committed (only .env.example):"
+        files: '(^|/)\.env(\..+)?$'
+        exclude: '(^|/)\.env\.example$'
