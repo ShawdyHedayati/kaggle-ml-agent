@@ -24,8 +24,28 @@ def test_dataset_is_required():
         build_parser().parse_args([])
 
 
-def test_main_runs_offline(cars_csv):
-    assert main(["--dataset", str(cars_csv), "--target", "price"]) == 0
+def test_main_runs_offline(cars_csv, tmp_path, capsys):
+    state_file = tmp_path / "demo" / SNAPSHOT_FILE
+    args = ["--dataset", str(cars_csv), "--target", "price", "--state-file", str(state_file)]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "run demo: completed" in out
+    assert "Ridge" in out
+    assert (tmp_path / "demo" / "report.md").exists()
+
+
+def test_main_exit_code_when_target_missing(cars_csv, tmp_path, capsys):
+    state_file = tmp_path / "ask" / SNAPSHOT_FILE
+    assert main(["--dataset", str(cars_csv), "--state-file", str(state_file)]) == 3
+    assert "--target" in capsys.readouterr().out
+
+
+def test_main_refuses_to_reuse_a_run(cars_csv, tmp_path, capsys):
+    args = ["--dataset", str(cars_csv), "--target", "price"]
+    args += ["--state-file", str(tmp_path / "r1" / SNAPSHOT_FILE)]
+    assert main(args) == 0
+    assert main(args) == 4
+    assert "already exists" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

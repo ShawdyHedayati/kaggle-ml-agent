@@ -8,16 +8,18 @@ overrides), NFR-014.
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+from kaggle_ml_agent.agents import workflow_harness
+from kaggle_ml_agent.agents.models import RunConfig, TaskType
+from kaggle_ml_agent.memory.jsonl_memory import SNAPSHOT_FILE
+
 PROVIDERS = ("none", "ollama", "gemini", "anthropic", "litellm")
 
-# Run layout owned by the run store (memory/jsonl_memory.py, PR #17):
-#   <root>/<run_id>/scratchpad.json
-# TODO(student5): import SNAPSHOT_FILE from kaggle_ml_agent.memory.jsonl_memory once #17 merges.
-SNAPSHOT_FILE = "scratchpad.json"
+# Run layout owned by the run store: <root>/<run_id>/scratchpad.json
 DEFAULT_ROOT = Path("artifacts")
 
 
@@ -133,14 +135,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = build_parser().parse_args(argv)
     location = run_location(args.state_file)
-    # TODO(student5): hand off to workflow_harness.run(...) once the graph exists. It
-    # opens JsonlRunStore(location.root), then resume_workflow(run_id) if that run is in
-    # the store, else create_run(location.run_id) + run_workflow(...).
-    run = location.run_id or "<new>"
-    print(
-        f"[scaffold] dataset={args.dataset} target={args.target} provider={args.provider} "
-        f"max_iterations={args.max_iterations} seed={args.seed} "
-        f"store_root={location.root} run_id={run}"
+    config = RunConfig(
+        dataset=args.dataset,
+        target=args.target,
+        task=TaskType(args.task) if args.task else None,
+        provider=args.provider,
+        max_iterations=args.max_iterations,
+        seed=args.seed,
     )
-    print("[scaffold] workflow not implemented yet. See docs/PLAN.md.")
-    return 0
+    # Linear runner for now; the harness switches to the graph once its nodes are wired.
+    try:
+        result = workflow_harness.run(config, location.root, location.run_id)
+    except workflow_harness.StageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return workflow_harness.EXIT_CODES["failed"]
+    print(_console_summary(result))
+    return result.exit_code
+
+
+def _console_summary(result: workflow_harness.RunResult) -> str:
+    """A few lines for the terminal; the full story is in report.md."""
+    s = result.summary
+    lines = [f"run {result.run_id}: {result.status}"]
+    if framing := s.get("framing"):
+        lines.append(f"  task: {framing['task_type']} on '{framing['target']}'")
+    for row in s.get("results", []):
+        label = f"{row['model']} (baseline)" if row["is_baseline"] else row["model"]
+        metrics = ", ".join(f"{k}={v:.3f}" for k, v in row["test"].items() if isinstance(v, float))
+        lines.append(f"  {label}: {metrics}")
+    for review in s.get("reviews", []):
+        if review["decision"] != "accept":
+            lines.append(f"  {review['gate']} gate: {review['decision']}")
+            lines.extend(f"    - {e}" for e in review["evidence"])
+    if final := s.get("final_answer"):
+        lines.append(f"  {final['text']}")
+    if message := s.get("message"):
+        lines.append(f"  {message}")
+    lines.append(f"  artifacts: {result.run_dir}")
+    return "\n".join(lines)

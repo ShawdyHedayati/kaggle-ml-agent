@@ -1,0 +1,186 @@
+"""Tests for the linear runner in agents/workflow_harness.py (Area E)."""
+
+import hashlib
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from kaggle_ml_agent.agents import workflow_harness as harness
+from kaggle_ml_agent.agents.models import RunConfig, RunOutcome, TaskType
+from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
+
+STAGES = [
+    "ingest",
+    "profile",
+    "frame_task",
+    "plan",
+    "review_plan",
+    "prepare_and_search",
+    "evaluate",
+    "review_result",
+    "persist",
+]
+
+
+def _csv(tmp_path, df, name="data.csv"):
+    path = tmp_path / name
+    df.to_csv(path, index=False)
+    return path
+
+
+def _run(tmp_path, dataset, run_id="r1", **config):
+    return harness.run(RunConfig(dataset=str(dataset), **config), tmp_path / "runs", run_id)
+
+
+def test_cars_fixture_completes_and_writes_artifacts(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv, target="price")
+
+    assert result.status == "completed"
+    assert result.exit_code == 0
+    assert result.summary["stages"] == STAGES
+    for name in ("manifest.json", "summary.json", "report.md", "scratchpad.json"):
+        assert (result.run_dir / name).exists()
+    models = {row["model"] for row in result.summary["results"]}
+    assert models == {"DummyRegressor", "Ridge", "RandomForest"}
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Test-set results" in report
+    final = result.summary["final_answer"]
+    assert final["best_model"] == "Ridge"
+    assert final["text"] in report
+
+
+def test_manifest_hashes_the_input(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv, target="price")
+
+    manifest = json.loads((result.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["sha256"] == hashlib.sha256(cars_csv.read_bytes()).hexdigest()
+    assert (manifest["n_rows"], manifest["n_columns"]) == (60, 6)
+
+
+def test_events_and_snapshot_go_through_the_run_store(cars_csv, tmp_path):
+    _run(tmp_path, cars_csv, target="price")
+
+    with JsonlRunStore(tmp_path / "runs") as store:
+        events = [stored.event for stored in store.read("r1")]
+        state = store.load_snapshot("r1")
+    transitions = [e.payload["to"] for e in events if e.kind == "transition"]
+    assert transitions == STAGES
+    assert {e.kind for e in events} >= {"transition", "tool_call", "review", "metric"}
+    assert state is not None and state.outcome is RunOutcome.COMPLETED
+    gates = [r.gate for r in state.validation_critique_log]
+    assert gates == ["plan", "pre_execution", "outcome", "final_answer"]
+
+
+def test_classification_with_text_and_bool_features(tmp_path):
+    rng = np.random.default_rng(0)
+    n = 120
+    x = rng.normal(size=n)
+    df = pd.DataFrame(
+        {
+            "x": x,
+            "flag": x > 0,
+            "colour": rng.choice(["red", "blue"], n),
+            "label": np.where(x + rng.normal(scale=0.3, size=n) > 0, "yes", "no"),
+        }
+    )
+    result = _run(tmp_path, _csv(tmp_path, df), target="label")
+
+    assert result.status == "completed"
+    assert result.summary["framing"]["task_type"] == "classification"
+    assert result.summary["split"]["stratified"]
+
+
+def test_numbers_stored_as_text_are_coerced(tmp_path):
+    sizes = [(i * 7) % 40 + 1 for i in range(40)]
+    df = pd.DataFrame({"size": sizes, "price": [f"${1000 + 25 * s:,}" for s in sizes]})
+    result = _run(tmp_path, _csv(tmp_path, df), target="price")
+
+    assert result.status == "completed"
+    assert [c["column"] for c in result.summary["coerced_columns"]] == ["price"]
+
+
+def test_missing_target_asks_for_one(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv)
+
+    assert result.status == "needs_input"
+    assert result.exit_code == 3
+    assert "--target" in result.summary["message"]
+    assert result.summary["stages"] == ["ingest", "profile", "frame_task"]
+
+
+def test_ambiguous_target_asks_for_task_unless_given(tmp_path):
+    # x is not 0, 1, 2, ... so it isn't mistaken for a row id.
+    df = pd.DataFrame({"x": [i * 0.7 % 5 for i in range(30)], "rating": [1, 2, 3, 4, 5] * 6})
+    path = _csv(tmp_path, df)
+
+    assert _run(tmp_path, path, "a", target="rating").status == "needs_input"
+    forced = _run(tmp_path, path, "b", target="rating", task=TaskType.REGRESSION)
+    assert forced.summary["framing"]["task_type"] == "regression"
+
+
+def test_noise_target_is_rejected_by_the_outcome_gate(tmp_path):
+    rng = np.random.default_rng(1)
+    df = pd.DataFrame({"x": rng.normal(size=80), "y": rng.normal(size=80)})
+    result = _run(tmp_path, _csv(tmp_path, df), target="y")
+
+    assert result.status == "rejected"
+    assert result.exit_code == 1
+    assert result.summary["reviews"][-1]["gate"] == "outcome"
+
+
+def test_bad_input_is_an_input_failure(tmp_path):
+    result = _run(tmp_path, tmp_path / "missing.csv", target="y")
+
+    assert result.status == "failed"
+    assert result.summary["failure_class"] == "input"
+    assert (result.run_dir / "report.md").exists()
+
+
+def test_live_provider_is_a_configuration_failure(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv, target="price", provider="ollama")
+
+    assert result.summary["failure_class"] == "configuration"
+
+
+def test_unexpected_errors_are_recorded_as_internal(cars_csv, tmp_path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(harness, "profile_dataset", boom)
+    result = _run(tmp_path, cars_csv, target="price")
+
+    assert result.status == "failed"
+    assert result.summary["failure_class"] == "internal"
+    assert "disk on fire" in result.summary["message"]
+
+
+def test_existing_run_is_not_overwritten(cars_csv, tmp_path):
+    _run(tmp_path, cars_csv, target="price")
+
+    with pytest.raises(harness.StageError, match="already exists"):
+        _run(tmp_path, cars_csv, target="price")
+
+
+def test_runs_are_reproducible(cars_csv, tmp_path):
+    first = _run(tmp_path, cars_csv, "a", target="price").summary["results"]
+    second = _run(tmp_path, cars_csv, "b", target="price").summary["results"]
+
+    assert first == second
+
+
+def test_final_answer_leads_with_f1_on_imbalanced_classes(tmp_path):
+    # About 1 in 9 rows is "yes": imbalanced, so the run is graded on F1, not accuracy.
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=200)
+    df = pd.DataFrame({"x": x, "label": np.where(x > 1.2, "yes", "no")})
+    result = _run(tmp_path, _csv(tmp_path, df), target="label")
+
+    assert result.status == "completed"
+    assert result.summary["final_answer"]["headline_metric"] == "f1_macro"
+    assert result.summary["reviews"][-1] == {
+        **result.summary["reviews"][-1],
+        "gate": "final_answer",
+        "decision": "accept",
+    }
