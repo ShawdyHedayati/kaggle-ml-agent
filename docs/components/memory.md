@@ -23,8 +23,10 @@ It does not:
 - `memory/compaction.py`: token budget + compaction. Not implemented.
 
 ## Public interface
-`JsonlRunStore` (`memory/jsonl_memory.py`) satisfies `RunStore` and adds the run and
-read methods below.
+`RunStore` (`memory/repository.py`) is the contract the graph and harness code against.
+It has `create_run`, `open_run`, `append_event`, `read`, `save_snapshot`,
+`load_snapshot`, and `load_pending`. `JsonlRunStore` (`memory/jsonl_memory.py`) inherits
+it, so mypy checks every signature, and adds `next_seq`, `list_runs`, and `close`.
 
 | Function / class | Signature | Notes |
 | -- | -- | -- |
@@ -46,8 +48,8 @@ Not implemented (Sprint 3): `compaction.estimate_tokens(events) -> int` (chars Ã
 
 ## Inputs and outputs
 - Consumes `Event` and `WorkflowState` from `agents/models.py`.
-- Produces `StoredEvent` (defined here) from `read`, and `WorkflowState` from
-  `load_snapshot`.
+- Produces `StoredEvent` (defined in `memory/repository.py`) from `read`, and
+  `WorkflowState` from `load_snapshot`.
 - `Event` has no sequence number. The store owns `seq`: it writes it into each JSONL
   line next to the event fields and returns it beside the event on read, so
   `agents/models.py` is unchanged. See
@@ -92,8 +94,9 @@ On disk, each run is one folder:
 - No flags or environment variables. Standard library only; no new dependencies.
 
 ## Tests
-`tests/unit/test_jsonl_memory.py` (27 tests) proves:
-- it satisfies `RunStore`; `create_run`, `open_run`, and `list_runs` behave as documented
+`tests/unit/test_jsonl_memory.py` (28 tests) proves:
+- a full run works using only `RunStore` methods; `create_run`, `open_run`, and `list_runs`
+  behave as documented
 - `seq` is sequential, written into each line, and continues from disk in a fresh store
 - `after_seq` filtering works
 - a torn final line is skipped and repaired on the next append; mid-file corruption and
@@ -119,3 +122,4 @@ On disk, each run is one folder:
 - 2026-10-25: implemented `JsonlRunStore`; documented interface, behavior, failure modes, and tests
 - 2026-10-26: added ADR 0004 (store-assigned `seq`) and a store demo script in `experiments/`
 - 2026-10-29: `_parse` rejects a `seq` that is not a non-negative integer (review on #17)
+- 2026-11-04: added `create_run`, `open_run`, `read`, `load_pending`, and `pending` to `RunStore`; moved `StoredEvent` to `memory/repository.py` (#23)
