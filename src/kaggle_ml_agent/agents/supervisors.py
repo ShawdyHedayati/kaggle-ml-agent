@@ -510,4 +510,192 @@ def review_outcome(
     )
 
 
-# TODO(area-a): review_final lands in Sprint 3.
+class FinalSummary(BaseModel):
+    """What the run tells the user at the end. The final answer gate checks it.
+
+    The fields are the claims, so the gate can check each one against the
+    results. `text` is the plain-language version for the report.
+    """
+
+    task_type: TaskType
+    best_model: str
+    headline_metric: str
+    best_score: float
+    baseline: str
+    baseline_score: float
+    caveats: list[str] = Field(default_factory=list)
+    text: str
+
+
+# Scores in the summary can be rounded, but not by more than this.
+SCORE_TOLERANCE = 0.005
+
+
+def offline_summary(
+    candidates: Sequence[EvaluationInput],
+    baseline: EvaluationInput,
+    plan: ExecutionPlan,
+    warnings: Sequence[str] = (),
+) -> FinalSummary:
+    """Write the final summary from fixed rules. Same results, same summary.
+
+    Call it after the outcome gate accepts, so there's a winner to report.
+
+    Args:
+        candidates: The evaluated candidates.
+        baseline: The evaluated baseline.
+        plan: The accepted plan.
+        warnings: Anything the user should know, carried over as caveats.
+
+    Returns:
+        The summary.
+
+    Raises:
+        ValueError: If no candidate or the baseline has a score to compare on.
+    """
+    metric = _compare_metric(plan)
+    best = _best(candidates, metric)
+    base_score = baseline.value(metric)
+    if best is None or base_score is None:
+        raise ValueError(f"Nothing to summarize: no {metric} to compare on")
+    model, score = best
+
+    target = plan.framing.target_column
+    if plan.framing.task_type is TaskType.REGRESSION:
+        guess = "always guesses the average"
+    else:
+        guess = "always guesses the most common class"
+    text = (
+        f"We tried {len(candidates)} models to predict {target}. The best was "
+        f"{model.estimator}, with {metric} {score:.2f} on rows it never saw in training. "
+        f"A baseline that {guess} got {base_score:.2f}."
+    )
+    # The accuracy trap: say why the run wasn't graded on accuracy.
+    if metric.startswith("f1"):
+        text += " We graded on F1 because it can't be gamed by always guessing the common class."
+    return FinalSummary(
+        task_type=plan.framing.task_type,
+        best_model=model.estimator,
+        headline_metric=metric,
+        best_score=score,
+        baseline=baseline.estimator,
+        baseline_score=base_score,
+        caveats=list(warnings),
+        text=text,
+    )
+
+
+def review_final_answer(
+    summary: FinalSummary,
+    candidates: Sequence[EvaluationInput],
+    baseline: EvaluationInput,
+    plan: ExecutionPlan,
+    outcome: SupervisorReview,
+    config: RunConfig,
+    iteration: int = 0,
+) -> SupervisorReview:
+    """FR-6.1 gate 4. Runs in persist, before the summary is shown.
+
+    Checks every claim in the summary against the results, so the report can't
+    say something the numbers don't (FR-016). Problems give REVISE until
+    config.max_iterations is used up, then REJECT, same as the other gates.
+    """
+    # FR-016. A run the outcome gate didn't accept has no result to present, and
+    # rewriting the summary won't change that.
+    if outcome.decision is not Decision.ACCEPT:
+        return SupervisorReview(
+            gate="final_answer",
+            decision=Decision.REJECT,
+            evidence=[f"Outcome gate didn't accept this run ({outcome.decision.value})"],
+            recommendations=["Report the run as rejected with the outcome gate's evidence"],
+        )
+
+    evidence: list[str] = []
+    recommendations: list[str] = []
+    metric = _compare_metric(plan)
+
+    if summary.task_type is not plan.framing.task_type:
+        evidence.append(
+            f"Summary says {summary.task_type.value} but the plan is {plan.framing.task_type.value}"
+        )
+        recommendations.append("Rewrite the summary for the planned task")
+
+    if summary.headline_metric != metric:
+        if summary.headline_metric == "accuracy":
+            # Tommy's accuracy trap, in the report this time.
+            evidence.append(
+                f"Summary leads with accuracy but the run was graded on {metric}. "
+                "Always guessing the common class can score high accuracy"
+            )
+        else:
+            evidence.append(
+                f"Summary leads with {summary.headline_metric}, run was graded on {metric}"
+            )
+        recommendations.append(f"Lead with {metric}")
+
+    best = _best(candidates, metric)
+    if best is not None and summary.best_model != best[0].estimator:
+        evidence.append(
+            f"Summary calls {summary.best_model} the best, but {best[0].estimator} "
+            f"has the highest {metric}"
+        )
+        recommendations.append(f"Report {best[0].estimator} as the best model")
+
+    named = next((c for c in candidates if c.estimator == summary.best_model), None)
+    if named is None:
+        evidence.append(f"Summary names {summary.best_model}, which wasn't evaluated")
+        recommendations.append("Only report models that were evaluated")
+    else:
+        actual = named.value(summary.headline_metric)
+        if actual is None or abs(actual - summary.best_score) > SCORE_TOLERANCE:
+            evidence.append(
+                f"Summary gives {summary.best_model} {summary.headline_metric} "
+                f"{summary.best_score:.3f}, results say {_fmt(actual)}"
+            )
+            recommendations.append("Quote the score from the results")
+
+    if summary.baseline != plan.baseline or summary.baseline != baseline.estimator:
+        evidence.append(f"Summary's baseline is {summary.baseline}, plan's is {plan.baseline}")
+        recommendations.append(f"Compare against {plan.baseline}")
+    else:
+        actual = baseline.value(summary.headline_metric)
+        if actual is None or abs(actual - summary.baseline_score) > SCORE_TOLERANCE:
+            evidence.append(
+                f"Summary gives the baseline {summary.baseline_score:.3f}, "
+                f"results say {_fmt(actual)}"
+            )
+            recommendations.append("Quote the baseline score from the results")
+
+    if summary.best_model not in summary.text:
+        evidence.append("Summary text doesn't name the best model")
+        recommendations.append(f"Name {summary.best_model} in the text")
+
+    if not evidence:
+        return SupervisorReview(
+            gate="final_answer",
+            decision=Decision.ACCEPT,
+            evidence=[
+                f"{summary.best_model} at {metric} {summary.best_score:.3f} against "
+                f"{summary.baseline} at {summary.baseline_score:.3f} matches the results"
+            ],
+        )
+
+    if iteration >= config.max_iterations:
+        evidence.append(f"Revision budget spent ({iteration} of {config.max_iterations})")
+        return SupervisorReview(
+            gate="final_answer",
+            decision=Decision.REJECT,
+            evidence=evidence,
+            recommendations=recommendations,
+        )
+
+    return SupervisorReview(
+        gate="final_answer",
+        decision=Decision.REVISE,
+        evidence=evidence,
+        recommendations=recommendations,
+    )
+
+
+def _fmt(value: float | None) -> str:
+    return "nothing" if value is None else f"{value:.3f}"

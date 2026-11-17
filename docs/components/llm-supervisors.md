@@ -1,9 +1,8 @@
 # LLM Prompts & Supervisors
 
 - Owner: Area A (Bellarose)
-- Status: Partial. Offline planner, live planner, plan gate, pre-execution gate, and
-  outcome gate are implemented. The final-answer gate is not implemented, and the live
-  planner can't build a model from `--provider` yet.
+- Status: Partial. Offline planner, live planner, and all four gates are implemented.
+  The live planner can't build a model from `--provider` yet.
 - Requirements: FR-2.1, FR-2.2, FR-005, FR-006, FR-007, FR-008, FR-010, FR-011, FR-012,
   FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008, NFR-2
 
@@ -29,6 +28,9 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `review_pre_execution` | `(dataset_path, plan) -> SupervisorReview` | Pre-execution gate. Reads the CSV header only. |
 | `EvaluationInput` | pydantic model (`agents/supervisors.py`) | Stand-in for Area C's `EvaluationReport`, same field names. Holds `MetricInput` and `CVScoreInput`. |
 | `review_outcome` | `(candidates, baseline, plan, config, iteration=0, errors=()) -> SupervisorReview` | Outcome gate (FR-6.1 gate 3). |
+| `FinalSummary` | pydantic model (`agents/supervisors.py`) | The claims the run makes at the end (best model, headline metric, scores, baseline) plus a plain-language `text`. |
+| `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary, for `provider="none"`. Call it after the outcome gate accepts. |
+| `review_final_answer` | `(summary, candidates, baseline, plan, outcome, config, iteration=0) -> SupervisorReview` | Final answer gate (FR-6.1 gate 4). |
 | `GATES` | `tuple[str, ...]` | `plan`, `pre_execution`, `outcome`, `final_answer`. |
 
 ## Inputs and outputs
@@ -131,6 +133,24 @@ throw it out. Fold variation is the overfitting signal instead.
 No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
 spent, the same as the plan gate.
 
+### Final answer gate (`review_final_answer`)
+Runs inside `persist`, before the summary is shown. Checks each claim in the
+`FinalSummary` against the evaluation results, so the report can't say something the
+numbers don't (FR-016):
+1. If the outcome gate didn't accept the run, `REJECT` straight away. There's no
+   result to present, and rewriting the summary won't change that.
+2. The summary's task type matches the plan.
+3. It leads with the compare metric. Leading with accuracy on a run graded on F1 gets
+   its own finding: that's the sponsor's accuracy trap, in the report.
+4. The model it calls best has the highest compare metric.
+5. The best and baseline scores match the results within `SCORE_TOLERANCE` (0.005), so
+   rounding is fine.
+6. The baseline is the one the plan named.
+7. The text names the best model.
+
+No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
+spent.
+
 ## Failure modes
 | Situation | What the caller sees |
 | -- | -- |
@@ -172,7 +192,8 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   locally or on the HPC) needs the `openai` extra for pydantic-ai, which is a
   `pyproject.toml` change and comes in its own PR.
 - There's no test against a real model yet.
-- The `final_answer` gate is not implemented.
+- The final summary is fixed-rule only. A live, model-written summary would go through
+  the same gate.
 - No train-vs-test check yet. The sponsor suggested using one only to make the
   agent try heavier regularization, not to fail a run. Area C's results don't include
   train scores yet.
@@ -191,3 +212,4 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-11-10: live planner with reviewer feedback in the prompt, and backoff (NFR-2)
 - 2026-11-17: `profile_input_from` builds the planner input from Area C's profile and framing
 - 2026-11-17: planner prompt gets every earlier review, not just the last
+- 2026-11-17: final answer gate and the offline summary
