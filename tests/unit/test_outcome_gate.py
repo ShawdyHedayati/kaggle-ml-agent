@@ -285,3 +285,30 @@ def test_outcome_gate_does_not_fail_on_a_train_test_gap(house_profile, config):
     review = review_outcome([ridge, forest], _regression("DummyRegressor", 0.0), plan, config)
     assert review.decision is Decision.ACCEPT
     assert any("RandomForest" in e for e in review.evidence)
+
+
+def test_outcome_gate_will_not_compare_on_an_unreported_metric(churn_profile, config):
+    """#22. A loss like log_loss is lower-is-better and evaluate doesn't report it."""
+    plan = offline_plan(churn_profile, config)
+    plan.cv.scoring = ["neg_log_loss", "accuracy", "f1_macro"]
+    candidates = [
+        _classification("LogisticRegression", 0.71),
+        _classification("RandomForest", 0.68),
+    ]
+    review = review_outcome(candidates, _classification("DummyClassifier", 0.47), plan, config)
+    assert review.decision is Decision.REVISE
+    assert any("Can't compare on log_loss" in e for e in review.evidence)
+
+
+def test_outcome_gate_compares_on_roc_auc_when_the_plan_does(churn_profile, config):
+    plan = offline_plan(churn_profile, config)
+    plan.cv.scoring = ["roc_auc", "accuracy", "f1_macro"]
+    forest = _classification("RandomForest", 0.5)
+    forest.metrics.append(MetricInput(name="roc_auc", value=0.81))
+    ridge = _classification("LogisticRegression", 0.5)
+    ridge.metrics.append(MetricInput(name="roc_auc", value=0.74))
+    dummy = _classification("DummyClassifier", 0.47)
+    dummy.metrics.append(MetricInput(name="roc_auc", value=0.5))
+    review = review_outcome([ridge, forest], dummy, plan, config)
+    assert review.decision is Decision.ACCEPT
+    assert any("RandomForest at roc_auc 0.810" in e for e in review.evidence)

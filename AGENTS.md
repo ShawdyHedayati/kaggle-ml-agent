@@ -60,8 +60,10 @@ Describe what the code actually does, not what it will do someday.
 
 ## Commits
 
-Conventional Commits: `feat(ml-tools): add cardinality check`. Scopes:
-`llm`, `graph`, `ml-tools`, `memory`, `cli`, `docs`, `infra`.
+Conventional Commits: `feat(ml-tools): add cardinality check`. Types:
+`feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `perf`, `build`, `spike`.
+Scopes: `llm`, `graph`, `ml-tools`, `memory`, `cli`, `docs`, `infra`.
+Checked by `scripts/check_commit_msg.py` (commit-msg hook + CI `pr-title`).
 
 ## Where things are
 
