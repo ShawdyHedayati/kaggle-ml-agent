@@ -64,7 +64,8 @@ happened). Anything in review links its PR.
 ### Sprint 0: Foundation (Sep 29 to Oct 4)
 Goal: everyone can build, test, and open a PR. Roles picked. Biggest unknowns spiked.
 - [x] PM/E: repo settings, labels, `uv lock` committed
-- [ ] PM/E: branch protection (blocked: GitHub needs Pro, or a public repo, to protect `main` on a private repo)
+- [ ] PM/E: branch protection (not doing: needs GitHub Pro on a private repo, so `main` is
+  protected by process: hooks, CI, PM review, squash merges)
 - [x] PM: run role picking, fill in the table and CODEOWNERS
 - [x] PM: send sponsor questions from `open-questions.md` (answers still to be recorded there)
 - [x] All: clone, `mise run setup`, `mise run check` green on your machine (Windows + Mac/Linux)
@@ -86,17 +87,21 @@ Spike results decide whether Sprint 1 goes as written.
 
 ### Sprint 1: Deterministic core (Oct 5 to Oct 18)
 Goal: pure-Python pipeline works end to end with no graph and no LLM.
-- [ ] C: `profile_dataset`, `infer_task`, `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate`, plus `ml_tools/schemas.py` (ADR 0003)
-- [ ] D: `JsonlRunStore` append/read and snapshots (in review, #17), `RunStore` protocol additions (#23), SQLite run index (not started)
-- [ ] B: node definitions + transitions table in docs, graph skeleton with stub nodes
+- [x] C: `profile_dataset`, `infer_task`, plus `ml_tools/schemas.py` (ADR 0003) (#26)
+- [ ] C: `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate` (in review, #27)
+- [x] D: `JsonlRunStore` append/read and snapshots (#17), `RunStore` protocol additions (#33)
+- [ ] D: SQLite run index (not started)
+- [x] B: node definitions + transitions table in docs, graph skeleton with stub nodes (#31)
 - [x] A: offline planner (`provider="none"`), plan schema, pre-execution gate (deterministic)
-- [ ] E: CLI wiring to harness (`--state-file` in review, #21), Kaggle download, input manifest with SHA-256 (FR-002)
+- [x] E: `--state-file` aligned with the run store layout (#21)
+- [ ] E: CLI wiring to harness, Kaggle download, input manifest with SHA-256 (FR-002)
 
 ### Sprint 2: Orchestrator (Oct 19 to Nov 1)
 Goal: graph runs the full offline pipeline and writes JSONL + snapshot.
 **Milestone: car dataset cleaned and modeled with no manual steps (proposal Phase 2).**
 - [ ] B: all 9 nodes live, bounded retries, ask_user pause/resume
 - [ ] D: snapshot save/load, resume from checkpoint (FR-019)
+  (snapshots in #17 and node registry in #36 are merged; resume waits on B's `resume_workflow`)
 - [ ] C: min(precision, recall) @15% custom metric, feature importances
 - [ ] E: offline E2E integration test in CI
 
@@ -104,6 +109,8 @@ Goal: graph runs the full offline pipeline and writes JSONL + snapshot.
 Goal: live planner and 4 supervisors with bounded revision loop.
 **Milestone: demonstrate R² improvement across iterations (e.g. ~0.26 to ~0.79).**
 - [ ] A: pydantic-ai planner, 4 supervisors, exponential backoff
+  (live planner and backoff merged in #35; plan, pre-execution and outcome gates done;
+  final-answer gate not started)
 - [ ] D: compaction at ~8k tokens without losing audit evidence
 - [ ] C: log-transform target, QuantileTransformer option
 - [ ] B + A: test proving LLM text cannot bypass a failed deterministic gate (NFR-003)
