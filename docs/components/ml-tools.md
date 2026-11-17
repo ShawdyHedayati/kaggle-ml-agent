@@ -1,8 +1,8 @@
 # Scikit-Learn ML Tools
 
 - Owner: Area C (Kyle)
-- Status: In progress (loading, profiling and task framing implemented; preprocessing,
-  splitting, fitting and metrics not implemented yet)
+- Status: In progress (Sprint 1 tools implemented; min(precision, recall) metric,
+  feature importances and diagnostics are Sprint 2)
 - Requirements: FR-003, FR-004, FR-005, FR-007, FR-009 to FR-015, NFR-002, NFR-004
 
 ## Purpose
@@ -20,13 +20,17 @@ downloading data (Area E). It never executes LLM-generated code.
 ## Files
 - `ml_tools/registry.py`: `register_tool`, `get_tool`, `list_tools`
 - `ml_tools/schemas.py`: Pydantic result models (`DatasetProfile`, `ColumnProfile`,
-  `TargetProfile`, `CoercionReport`, `TaskInference`)
+  `TargetProfile`, `CoercionReport`, `TaskInference`, `PreprocessingConfig`,
+  `SplitSummary`, `DataSplit`, `CVScore`, `FitResult`, `FittedModel`, `Metric`,
+  `EvaluationReport`)
 - `ml_tools/eda.py`: `load_csv`, `coerce_numeric_columns`, `profile_dataset`
 - `ml_tools/framing.py`: `infer_task`
+- `ml_tools/preprocessing.py`: `build_preprocessor`, `split_data`
+- `ml_tools/modeling.py`: `ESTIMATORS` allow-list, `make_estimator`, `build_baseline`,
+  `search_and_fit`
+- `ml_tools/metrics.py`: `evaluate`
 - `ml_tools/__init__.py`: imports every tool module so all tools are registered
-- Not implemented yet (issue #9, next PR): `build_preprocessor`, `split_data`,
-  `build_baseline`, `search_and_fit`, `evaluate`. `balanced_min_precision_recall` is
-  Sprint 2.
+- Not implemented yet: `balanced_min_precision_recall` (Sprint 2).
 
 ## Public interface
 | Function / class | Signature | Notes |
@@ -38,9 +42,17 @@ downloading data (Area E). It never executes LLM-generated code.
 | `coerce_numeric_columns` | `(df, columns: list[str]) -> tuple[pd.DataFrame, list[CoercionReport]]` | Strips `$`, `,` and spaces, converts to float. Returns a copy. |
 | `profile_dataset` | `(df, target: str \| None = None, max_categories: int = 20) -> DatasetProfile` | FR-003 schema checks + FR-004 EDA. |
 | `infer_task` | `(profile, task: TaskType \| None = None, max_classes: int = 20) -> TaskInference` | FR-005 framing with evidence. |
+| `build_preprocessor` | `(numeric_columns, categorical_columns, config: PreprocessingConfig \| None = None) -> ColumnTransformer` | Unfitted. FR-010. |
+| `split_data` | `(df, framing: TaskInference, test_size=0.2, seed=42, stratify: bool \| None = None) -> DataSplit` | FR-011. |
+| `build_baseline` | `(task: TaskType) -> str` | `DummyRegressor` or `DummyClassifier` (FR-007). |
+| `make_estimator` | `(name: str, task: TaskType, seed: int = 42) -> BaseEstimator` | Allow-list lookup. Not a registered tool. |
+| `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10) -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). |
+| `evaluate` | `(fitted: FittedModel, split: DataSplit) -> EvaluationReport` | FR-014 test metrics. |
+| `EvaluationReport.value` | `(name: str) -> float \| None` | Metric lookup helper. |
 
 Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
-`infer_task`.
+`infer_task`, `build_preprocessor`, `split_data`, `build_baseline`, `search_and_fit`,
+`evaluate`.
 
 ## Inputs and outputs
 - Consumes `TaskType` from `agents/models.py` and pandas DataFrames.
@@ -49,7 +61,8 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
   field names as Area A's placeholder `ProfileInput` (`target_column`,
   `numeric_columns`, `categorical_columns`, `n_rows`, `minority_class_fraction`,
   `n_classes`, `has_missing_values`). The task type comes from
-  `TaskInference.task_type`.
+  `TaskInference.task_type`. `EvaluationReport` validates directly into Area A's
+  `EvaluationInput`.
 
 | Model | Key fields |
 | -- | -- |
@@ -57,6 +70,15 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 | `ColumnProfile` | `kind` (numeric / categorical / datetime), missingness, `n_unique`, `is_constant`, `is_identifier_like`, `is_numeric_like_text`, `parse_failures`, numeric stats (mean, std, min, max, skew, IQR outlier count), `top_values` |
 | `TargetProfile` | `kind`, `n_missing`, `n_unique`, `is_integer_valued`, `is_numeric_like_text`, `skew`, `class_fractions`, `minority_class_fraction` |
 | `TaskInference` | `task_type`, `target_column`, `needs_confirmation`, `reason`, `evidence`, `numeric_columns`, `categorical_columns`, `excluded_columns` |
+| `PreprocessingConfig` | `numeric_imputation`, `categorical_imputation`, `categorical_encoding`, `unknown_category_handling`, `apply_scaling`. Same option names as Area A's `PreprocessingPlan` (minus `scaling_reason`). |
+| `SplitSummary` | `target_column`, `task_type`, `feature_columns`, `n_train`, `n_test`, `n_dropped_missing_target`, `test_size`, `random_state`, `stratified`, `note` |
+| `DataSplit` (dataclass) | `X_train`, `X_test`, `y_train`, `y_test`, `summary` |
+| `FitResult` | `estimator`, `task_type`, `best_params`, `n_combinations`, `cv_strategy`, `cv_folds`, `primary_metric`, `cv_scores` (name to `CVScore`: mean, std, folds), `fit_seconds` |
+| `FittedModel` (dataclass) | `pipeline` (refit `Pipeline`), `result` |
+| `EvaluationReport` | `estimator`, `task_type`, `n_test`, `metrics` (list of `Metric`: name, value, unavailable_reason), `cv_scores` |
+
+`DataSplit` and `FittedModel` hold DataFrames and a fitted pipeline, so they are
+dataclasses, not JSON. Store their `summary` / `result` in state and logs.
 
 ## Behavior
 The intended order, which the graph (Area B) will run:
@@ -68,7 +90,15 @@ flowchart LR
     coerce --> profile
     profile --> infer[infer_task]
     infer -->|needs_confirmation| ask[ask_user, Area B]
+    infer --> split[split_data]
+    infer --> pre[build_preprocessor]
+    split --> fit[search_and_fit]
+    pre --> fit
+    fit --> eval[evaluate]
 ```
+
+`search_and_fit` runs once for the baseline (`build_baseline`, no grid) and once per
+candidate from the plan.
 
 ### `profile_dataset`
 1. Rejects an empty frame, an unknown target, or a target name that appears twice.
@@ -101,6 +131,52 @@ flowchart LR
 
 The output lists the feature roles and excluded columns from the profile.
 
+### `build_preprocessor`
+- Numeric: `SimpleImputer` (median, mean, or constant 0), then `StandardScaler` when
+  `apply_scaling` is set.
+- Categorical: cast to object dtype (profiling treats bool columns as categorical,
+  and `SimpleImputer` rejects bool), then `SimpleImputer` (most frequent, or constant
+  `__missing__`), then `OneHotEncoder(handle_unknown=...)` or `OrdinalEncoder`.
+  Ordinal with "ignore" gives unseen categories the code -1.
+- Columns not listed are dropped. The result is unfitted.
+
+### `split_data`
+1. Drops rows with a missing target and counts them.
+2. Stratifies classification by default. If a class has a single row, or the test
+   set would have fewer rows than there are classes, it splits without stratifying
+   and says why in `note`. Forcing `stratify=True` in that case raises.
+3. `train_test_split(test_size, random_state=seed)`; the policy is recorded in
+   `SplitSummary`.
+
+### `search_and_fit`
+1. Looks up the estimator in the `ESTIMATORS` allow-list by name and task (Dummy,
+   Ridge, Lasso, LogisticRegression, RandomForest). Anything else raises.
+2. Checks every grid key against the estimator's real parameters, and checks the
+   grid has at most `max_combinations` (10) combinations before fitting anything.
+3. Builds `Pipeline([("prep", clone(preprocessor)), ("model", estimator)])`, so
+   preprocessing is re-fit inside each CV training fold.
+4. `GridSearchCV` with shuffled `KFold`, or `StratifiedKFold` when the split was
+   stratified, seeded with the split's `random_state`. The first scorer picks the
+   winner, which is refit on all of `X_train`.
+5. Reports the best parameters and every metric's mean, std and per-fold values for
+   the winner. Error metrics are flipped to positive and renamed (`mae`, `rmse`).
+
+Default scoring: MAE, RMSE, R² for regression (MAE picks the winner); balanced
+accuracy, accuracy, macro F1 for classification (balanced accuracy picks).
+
+### `evaluate`
+- Regression: `mae`, `rmse`, `r2` on `X_test`.
+- Classification: `accuracy`, `balanced_accuracy`, `precision_macro`,
+  `recall_macro`, `f1_macro`, `roc_auc`.
+- Precision, recall and F1 are scored per class and then averaged. If any class's
+  score is undefined (never predicted, or not in the test set), the metric is
+  unavailable and names those classes. sklearn's own `average="macro"` with
+  `zero_division=nan` silently leaves such a class out of the mean, which is why it
+  isn't used.
+- ROC-AUC uses `predict_proba`: binary scores the probability of `classes_[1]`,
+  multiclass uses one-vs-rest. Unavailable with a reason when the test set has one
+  class or the model has no `predict_proba`.
+
 ## Failure modes
 All raise `ValueError` with a message the user can act on (FR-003, FR-005).
 
@@ -114,9 +190,18 @@ All raise `ValueError` with a message the user can act on (FR-003, FR-005).
 | Text target with more than 20 distinct values (free text or IDs) | `infer_task` |
 | `task` override that the target can't support | `infer_task` |
 | No usable feature columns left | `infer_task` |
+| No feature columns, or a column in both lists | `build_preprocessor` |
+| `test_size` outside (0, 1), framing columns missing, fewer than 4 rows with a target, forced stratification impossible | `split_data` |
+| Estimator not on the allow-list or wrong for the task | `make_estimator`, `search_and_fit` |
+| Unknown grid parameter, grid over budget, `cv_folds` < 2 | `search_and_fit` |
+| Model and split disagree on task type | `evaluate` |
 
 Values that fail to parse in `coerce_numeric_columns` do not raise. They become
 missing and are counted in `CoercionReport.n_failed`.
+
+`search_and_fit` uses `error_score="raise"`, so a fit that fails inside CV raises
+instead of being scored as NaN. Undefined metrics in `evaluate` never raise; they
+come back with `value=None` and `unavailable_reason`.
 
 ## Configuration
 Module constants, not CLI flags yet:
@@ -130,8 +215,15 @@ Module constants, not CLI flags yet:
 | `IMBALANCE_THRESHOLD` | 0.2 for two classes, scaled by 2 / `n_classes` | `eda.py` (same rule as Area A's `is_imbalanced`) |
 | `MAX_CLASSES` | 20 | `framing.py` |
 | `AMBIGUOUS_MAX_CLASSES` | 10 | `framing.py` |
+| `DEFAULT_SEED` | 42 | `preprocessing.py` |
+| `DEFAULT_TEST_SIZE` | 0.2 | `preprocessing.py` |
+| `MAX_PARAM_COMBINATIONS` | 10 | `modeling.py` |
+| `DEFAULT_CV_FOLDS` | 3 | `modeling.py` |
+| `DEFAULT_SCORING` | see `search_and_fit` above | `modeling.py` |
 
-`max_categories` and `max_classes` are also function arguments.
+`max_categories`, `max_classes`, `test_size`, `seed`, `cv_folds`, `scoring` and
+`max_combinations` are also function arguments. The seed for CV and estimators comes
+from the split, so one `--seed` controls the whole run.
 
 ## Tests
 - `tests/unit/test_tool_registry.py`: register, look up, reject duplicates.
@@ -142,6 +234,20 @@ Module constants, not CLI flags yet:
   determinism, invalid inputs.
 - `tests/unit/test_framing.py`: every framing rule in the table above, overrides,
   and every refusal.
+- `tests/unit/test_preprocessing.py`: default and configured steps, unknown
+  categories, a bool feature through profile to `search_and_fit` (one-hot and
+  ordinal) with a pickle round trip, split sizes and dropped targets, seeding,
+  stratification and its fallback, invalid input.
+- `tests/unit/test_modeling.py`: baselines, the allow-list, best params and fold
+  scores, model beats baseline, reproducibility, budget and parameter checks, and a
+  leakage check (NFR-002): the fitted imputer's median equals the training median,
+  not the full-data median, and the caller's preprocessor is never fitted.
+- `tests/unit/test_metrics.py`: regression and binary metrics, an undefined macro
+  precision reported as unavailable (not 0, not dropped), ROC-AUC with one test
+  class, task mismatch.
+- `tests/integration/test_ml_tools_pipeline.py` (`integration`): load to evaluate
+  on the fixture with a baseline and two candidates, two runs give identical
+  reports, all Sprint 1 tools are registered.
 
 All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 
@@ -152,6 +258,17 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   90%+ unique values would be excluded.
 - The thresholds are fixed constants, not yet exposed as budgets (NFR-009).
 - No EDA artifact is written to disk; the graph and memory layer persist the profile.
+- The fitted pipeline is returned in memory, not saved to disk (FR-013 persistence is
+  open; it belongs with the artifact bundle, Areas D and E).
+- No target transform yet. On the car dataset a log target is the biggest win
+  (spike 0001), but it is under Could in `scope.md`.
+- Group-aware and time-aware CV are not supported (`GroupKFold` in Area A's plan
+  schema has no implementation here).
+- LightGBM is in Area A's estimator list and the live planner prompt, but not on
+  this allow-list yet. A plan that picks it fails in `search_and_fit` with a
+  `ValueError` listing the allowed estimators.
+- Model comparison, fold-variation diagnostics and over/underfitting flags (FR-015)
+  are not implemented.
 
 ## Changelog
 - 2026-09-29: scaffold created
@@ -161,5 +278,9 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 - 2026-10-14: added `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
   `infer_task` and their result models; replaced the empty `tools.py` with
   `eda.py`, `framing.py` and `schemas.py` (issue #9)
+- 2026-10-14: added `build_preprocessor`, `split_data`, `build_baseline`,
+  `search_and_fit`, `evaluate` and their result models (issue #9)
 - 2026-10-28: stratify recommendation scales its imbalance line with the class count,
   matching Area A; added `DatasetProfile.n_classes`
+- 2026-11-17: categorical pipeline casts to object before imputing, so bool feature
+  columns no longer crash `SimpleImputer` (PR #27 review)
