@@ -59,6 +59,19 @@ def _grades_on_rare_class(scorer: str) -> bool:
     return scorer.startswith(("f1", "roc_auc"))
 
 
+# Area C's short names for sklearn scorers, so plan scoring lines up with evaluate.
+_SCORE_NAMES = {"neg_mean_absolute_error": "mae", "neg_root_mean_squared_error": "rmse"}
+
+# Classification metrics Area C's evaluate reports. All higher is better.
+COMPARABLE_METRICS = frozenset(
+    {"accuracy", "balanced_accuracy", "precision_macro", "recall_macro", "f1_macro", "roc_auc"}
+)
+
+
+def _metric_name(scorer: str) -> str:
+    return _SCORE_NAMES.get(scorer, scorer.removeprefix("neg_"))
+
+
 def _metrics_fit_task(plan: ExecutionPlan, imbalanced: bool = False) -> str | None:
     """Return what's wrong with cv.scoring, or None if it fits the task.
 
@@ -80,6 +93,8 @@ def _metrics_fit_task(plan: ExecutionPlan, imbalanced: bool = False) -> str | No
     if not any(s.startswith("f1") for s in scoring):
         return "Classification plan has no F1 variant in cv.scoring"
     first = plan.cv.scoring[0]
+    if _metric_name(first) not in COMPARABLE_METRICS:
+        return f"cv.scoring picks the winner on {first}, which evaluate doesn't report"
     if imbalanced and not _grades_on_rare_class(first):
         return f"Classes are imbalanced but cv.scoring picks the winner on {first}"
     return None
@@ -165,6 +180,10 @@ def review_plan(
         evidence.append(problem)
         if imbalanced and "imbalanced" in problem:
             recommendations.append("Put f1_macro or roc_auc first in cv.scoring")
+        elif "doesn't report" in problem:
+            recommendations.append(
+                f"Put one of {', '.join(sorted(COMPARABLE_METRICS))} first in cv.scoring"
+            )
         else:
             recommendations.append("Fix cv.scoring to match the task type")
 
@@ -348,8 +367,7 @@ def _compare_metric(plan: ExecutionPlan) -> str:
     """R2 on regression, otherwise whatever the plan picks the winner on."""
     if plan.framing.task_type is TaskType.REGRESSION:
         return "r2"
-    # Match Area C's short metric names.
-    return plan.cv.scoring[0].removeprefix("neg_")
+    return _metric_name(plan.cv.scoring[0])
 
 
 def _metric_problems(report: EvaluationInput) -> list[str]:
@@ -429,7 +447,13 @@ def review_outcome(
     best = _best(candidates, metric)
     base_score = baseline.value(metric)
 
-    if best is None:
+    # Only compare on metrics where higher is better and evaluate reports them.
+    # The plan gate already checks this, but a plan can reach here without it.
+    if task is TaskType.CLASSIFICATION and metric not in COMPARABLE_METRICS:
+        best = None
+        evidence.append(f"Can't compare on {metric}, evaluate doesn't report it")
+        recommendations.append("Revise the plan so cv.scoring starts with a reported metric")
+    elif best is None:
         evidence.append(f"No candidate has a {metric} to compare")
         recommendations.append("Re-run evaluate on the candidates")
     else:

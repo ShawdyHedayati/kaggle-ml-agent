@@ -21,9 +21,10 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from types import TracebackType
-from typing import Any, NamedTuple, TextIO
+from typing import Any, TextIO
 
 from kaggle_ml_agent.agents.models import Event, WorkflowState
+from kaggle_ml_agent.memory.repository import RunStore, StoredEvent
 
 EVENTS_FILE = "execution_memory.jsonl"
 SNAPSHOT_FILE = "scratchpad.json"
@@ -33,24 +34,15 @@ class CorruptLogError(RuntimeError):
     """Raised when a run log has a malformed record that is not a torn final line."""
 
 
-class StoredEvent(NamedTuple):
-    """An event read back from the log, paired with the sequence number the store gave it.
-
-    Attributes:
-        seq: Position of the event in its run, starting at 0. Assigned by the store.
-        event: The event as it was appended.
-    """
-
-    seq: int
-    event: Event
-
-
-class JsonlRunStore:
+class JsonlRunStore(RunStore):
     """RunStore that writes each run's events and snapshot straight to disk.
 
     Sequence numbers are owned by the store, not by the caller: `append_event`
     assigns the next one and writes it into the JSONL line next to the event fields.
     `Event` itself has no `seq` field, so `read` returns `StoredEvent` pairs.
+
+    Inherits `RunStore` explicitly so mypy checks every signature against the protocol.
+    `next_seq` and `list_runs` are extras of this class, not part of the protocol.
 
     Use it as a context manager, or call `close`, so open log handles are released.
     """
