@@ -39,8 +39,8 @@ It does not:
 
 ## Inputs and outputs
 - Builds `RunConfig` (from `agents/models.py`) from the flags and passes it to the harness.
-- The harness reads Area C's `DatasetProfile` / `TaskInference` and turns them into
-  Area A's `ProfileInput` for the planner (ADR 0003), and Area C's `EvaluationReport`
+- The harness builds Area A's `ProfileInput` from Area C's `DatasetProfile` /
+  `TaskInference` with `profile_input_from` (ADR 0003), and Area C's `EvaluationReport`
   into Area A's `EvaluationInput` for the outcome gate.
 - Every stage appends `Event`s through `RunStore` (kinds `transition`, `tool_call`,
   `review`, `metric`, `warning`, `artifact`), and the final `WorkflowState` is saved as
@@ -88,7 +88,10 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
    error.
 7. `evaluate`: `evaluate` on the test set for every fitted model.
 8. `review_result`: outcome gate. Accept goes on, anything else ends `rejected`.
-9. `persist`: outcome `completed`.
+9. `persist`: Area A's `offline_summary` writes the plain-language result, and the
+   final answer gate checks every claim in it against the numbers. Accept gives
+   `completed` and the summary goes at the top of `report.md`; anything else ends
+   `rejected`.
 
 ### Artifacts (FR-021)
 ```
@@ -146,8 +149,9 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 
 `tests/unit/test_workflow_harness.py` proves:
 - the fixture completes, visits every stage in `NODE_ORDER` order, and writes every
-  artifact; the manifest hash matches the file
-- events and the final snapshot go through `JsonlRunStore`, with all three gate reviews
+  artifact, with the checked final summary in `report.md`; the manifest hash matches
+- events and the final snapshot go through `JsonlRunStore`, with all four gate reviews
+- on imbalanced classes the final summary leads with F1, not accuracy
 - classification with text and bool features, and a target stored as `$` text, work
 - missing or ambiguous targets give `needs_input`; `--task` resolves the ambiguity
 - a target that is pure noise is rejected by the outcome gate
@@ -171,11 +175,11 @@ scikit-learn datasets offline and prints one line each.
   `artifacts/scratchpad.json` and is not used by the CLI. Raised with Area B.
 - Resuming still requires `--dataset`. Checking that it matches the original run's
   input digest (FR-019) belongs in the harness.
-- No final-answer gate or ELI5 summary yet (FR-6.1, FR-021).
+- The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
 - 2026-09-29: scaffold created
 - 2026-10-28: `--state-file` now names a run in the store (`<root>/<run_id>/scratchpad.json`) instead of a bare `WorkflowState` file; default changed to "new run"; component doc filled in
 - 2026-11-17: harness with a linear runner, input manifest, `summary.json` / `report.md`,
   exit codes and failure classes; `mise run demo` starts a new run each time;
-  `mise run demo-datasets`
+  `mise run demo-datasets`; `persist` runs the final answer gate on Area A's offline summary

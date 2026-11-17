@@ -44,7 +44,11 @@ def test_cars_fixture_completes_and_writes_artifacts(cars_csv, tmp_path):
         assert (result.run_dir / name).exists()
     models = {row["model"] for row in result.summary["results"]}
     assert models == {"DummyRegressor", "Ridge", "RandomForest"}
-    assert "Test-set results" in (result.run_dir / "report.md").read_text(encoding="utf-8")
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Test-set results" in report
+    final = result.summary["final_answer"]
+    assert final["best_model"] == "Ridge"
+    assert final["text"] in report
 
 
 def test_manifest_hashes_the_input(cars_csv, tmp_path):
@@ -65,7 +69,8 @@ def test_events_and_snapshot_go_through_the_run_store(cars_csv, tmp_path):
     assert transitions == STAGES
     assert {e.kind for e in events} >= {"transition", "tool_call", "review", "metric"}
     assert state is not None and state.outcome is RunOutcome.COMPLETED
-    assert [r.gate for r in state.validation_critique_log] == ["plan", "pre_execution", "outcome"]
+    gates = [r.gate for r in state.validation_critique_log]
+    assert gates == ["plan", "pre_execution", "outcome", "final_answer"]
 
 
 def test_classification_with_text_and_bool_features(tmp_path):
@@ -163,3 +168,19 @@ def test_runs_are_reproducible(cars_csv, tmp_path):
     second = _run(tmp_path, cars_csv, "b", target="price").summary["results"]
 
     assert first == second
+
+
+def test_final_answer_leads_with_f1_on_imbalanced_classes(tmp_path):
+    # About 1 in 9 rows is "yes": imbalanced, so the run is graded on F1, not accuracy.
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=200)
+    df = pd.DataFrame({"x": x, "label": np.where(x > 1.2, "yes", "no")})
+    result = _run(tmp_path, _csv(tmp_path, df), target="label")
+
+    assert result.status == "completed"
+    assert result.summary["final_answer"]["headline_metric"] == "f1_macro"
+    assert result.summary["reviews"][-1] == {
+        **result.summary["reviews"][-1],
+        "gate": "final_answer",
+        "decision": "accept",
+    }

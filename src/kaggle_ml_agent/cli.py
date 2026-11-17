@@ -167,6 +167,8 @@ def _console_summary(result: workflow_harness.RunResult) -> str:
         if review["decision"] != "accept":
             lines.append(f"  {review['gate']} gate: {review['decision']}")
             lines.extend(f"    - {e}" for e in review["evidence"])
+    if final := s.get("final_answer"):
+        lines.append(f"  {final['text']}")
     if message := s.get("message"):
         lines.append(f"  {message}")
     lines.append(f"  artifacts: {result.run_dir}")

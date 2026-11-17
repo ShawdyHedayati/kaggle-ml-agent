@@ -65,6 +65,13 @@ def best_line(summary: dict[str, Any]) -> str:
     Returns:
         For example `Ridge r2=0.914 (baseline -1.118)`.
     """
+    if final := summary.get("final_answer"):
+        # The checked summary: the metric the run was graded on, not one we pick here.
+        metric = final["headline_metric"]
+        return (
+            f"{final['best_model']} {metric}={final['best_score']:.3f} "
+            f"(baseline {final['baseline_score']:.3f})"
+        )
     results = summary.get("results", [])
     task = summary.get("framing", {}).get("task_type")
     metric = "r2" if task == "regression" else "f1_macro"

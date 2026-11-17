@@ -41,9 +41,15 @@ from kaggle_ml_agent.agents.models import (
     SupervisorReview,
     WorkflowState,
 )
-from kaggle_ml_agent.agents.plan_generator import ProfileInput, generate_plan
+from kaggle_ml_agent.agents.plan_generator import (
+    ProfileInput,
+    generate_plan,
+    profile_input_from,
+)
 from kaggle_ml_agent.agents.supervisors import (
     EvaluationInput,
+    offline_summary,
+    review_final_answer,
     review_outcome,
     review_plan,
     review_pre_execution,
@@ -290,20 +296,6 @@ def _frame_task(run: _Run, profile: DatasetProfile, config: RunConfig) -> TaskIn
     return framing
 
 
-def _profile_input(profile: DatasetProfile, framing: TaskInference) -> ProfileInput:
-    """Area C's profile and framing, in the shape Area A's planner reads (ADR 0003)."""
-    return ProfileInput(
-        target_column=framing.target_column,
-        task_type=framing.task_type,
-        numeric_columns=framing.numeric_columns,
-        categorical_columns=framing.categorical_columns,
-        n_rows=profile.n_rows,
-        minority_class_fraction=profile.minority_class_fraction,
-        n_classes=profile.n_classes,
-        has_missing_values=profile.has_missing_values,
-    )
-
-
 def _plan(run: _Run, planner_input: ProfileInput, config: RunConfig) -> ExecutionPlan:
     run.enter("plan")
     try:
@@ -398,13 +390,22 @@ def _evaluate(run: _Run, prepared: dict[str, Any]) -> dict[str, EvaluationReport
     return reports
 
 
+@dataclass
+class _Outcome:
+    """The outcome gate's verdict plus the results it judged, for the final answer gate."""
+
+    review: SupervisorReview
+    baseline: EvaluationInput
+    candidates: list[EvaluationInput]
+
+
 def _review_result(
     run: _Run,
     reports: dict[str, EvaluationReport],
     plan: ExecutionPlan,
     config: RunConfig,
     errors: list[str],
-) -> bool:
+) -> _Outcome:
     run.enter("review_result")
     baseline = EvaluationInput.model_validate(reports[plan.baseline].model_dump())
     candidates = [
@@ -415,7 +416,7 @@ def _review_result(
     review = run.review(
         review_outcome(candidates, baseline, plan, config, run.state.current_iteration, errors)
     )
-    return review.decision is Decision.ACCEPT
+    return _Outcome(review=review, baseline=baseline, candidates=candidates)
 
 
 def _results_table(reports: dict[str, EvaluationReport], baseline: str) -> list[dict[str, Any]]:
@@ -432,8 +433,28 @@ def _results_table(reports: dict[str, EvaluationReport], baseline: str) -> list[
     return rows
 
 
-def _persist(run: _Run) -> None:
+def _persist(
+    run: _Run, outcome: _Outcome, plan: ExecutionPlan, config: RunConfig, errors: list[str]
+) -> bool:
+    """Write the final summary and check it with the final answer gate (FR-6.1, FR-016)."""
     run.enter("persist")
+    summary = offline_summary(outcome.candidates, outcome.baseline, plan, warnings=errors)
+    review = run.review(
+        review_final_answer(
+            summary,
+            outcome.candidates,
+            outcome.baseline,
+            plan,
+            outcome.review,
+            config,
+            run.state.current_iteration,
+        )
+    )
+    if review.decision is not Decision.ACCEPT:
+        return False
+    run.summary["final_answer"] = summary.model_dump(mode="json")
+    run.emit("artifact", {"final_answer": summary.text})
+    return True
 
 
 def _fmt(value: object) -> str:
@@ -452,6 +473,11 @@ def render_report(summary: dict[str, Any]) -> str:
     lines = [f"# Run {summary['run_id']}", "", f"**Status:** {summary['status']}", ""]
     if message := summary.get("message"):
         lines += [f"> {message}", ""]
+    if final := summary.get("final_answer"):
+        lines += ["## Summary", final["text"], ""]
+        lines += [f"- Caveat: {c}" for c in final["caveats"]]
+        if final["caveats"]:
+            lines += [""]
     if data := summary.get("input"):
         lines += [
             "## Input",
@@ -534,14 +560,16 @@ def run(config: RunConfig, root: Path, run_id: str | None = None) -> RunResult:
             df, path = _ingest(current, config)
             df, profile = _profile(current, df, config.target)
             framing = _frame_task(current, profile, config)
-            planner_input = _profile_input(profile, framing)
+            planner_input = profile_input_from(profile, framing)
             plan = _plan(current, planner_input, config)
             if _review_plan(current, plan, planner_input, path, config):
                 prepared, errors = _prepare_and_search(current, df, framing, plan)
                 reports = _evaluate(current, prepared)
                 current.summary["results"] = _results_table(reports, plan.baseline)
-                if _review_result(current, reports, plan, config, errors):
-                    _persist(current)
+                outcome = _review_result(current, reports, plan, config, errors)
+                if outcome.review.decision is Decision.ACCEPT and _persist(
+                    current, outcome, plan, config, errors
+                ):
                     state.outcome, status = RunOutcome.COMPLETED, "completed"
                 else:
                     state.outcome, status = RunOutcome.REJECTED, "rejected"
