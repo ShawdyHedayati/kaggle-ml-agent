@@ -98,7 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run the supervised ML workflow on a tabular dataset.",
     )
     # Sponsor-mandated flags
-    parser.add_argument("--dataset", required=True, help="Kaggle ref, URL, or local CSV path.")
+    parser.add_argument(
+        "--dataset",
+        required=True,
+        help="Local CSV, Kaggle ref (owner/dataset or owner/dataset/file.csv), or Kaggle URL.",
+    )
     parser.add_argument(
         "--state-file",
         type=parse_state_file,

@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from kaggle_ml_agent import datasets
 from kaggle_ml_agent.agents import workflow_harness as harness
 from kaggle_ml_agent.agents.models import RunConfig, RunOutcome, TaskType
 from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
@@ -99,6 +100,27 @@ def test_numbers_stored_as_text_are_coerced(tmp_path):
 
     assert result.status == "completed"
     assert [c["column"] for c in result.summary["coerced_columns"]] == ["price"]
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Numbers read from text" in report
+
+
+def test_units_and_ranges_are_read_end_to_end(tmp_path):
+    rng = np.random.default_rng(3)
+    hp = rng.integers(70, 900, 120)
+    df = pd.DataFrame(
+        {
+            "power": [f"{h} hp" if i % 5 else f"{h - 10}-{h + 10} hp" for i, h in enumerate(hp)],
+            "price": [f"${int(h * 180 + rng.normal(0, 9000)):,}" for h in hp],
+        }
+    )
+    result = _run(tmp_path, _csv(tmp_path, df), target="price")
+
+    assert result.status == "completed"
+    coerced = {c["column"]: c for c in result.summary["coerced_columns"]}
+    assert (coerced["power"]["unit"], coerced["power"]["n_ranges"]) == ("hp", 24)
+    assert "in hp: 120 values, 24 of them ranges" in (result.run_dir / "report.md").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_missing_target_asks_for_one(cars_csv, tmp_path):
@@ -184,3 +206,82 @@ def test_final_answer_leads_with_f1_on_imbalanced_classes(tmp_path):
         "gate": "final_answer",
         "decision": "accept",
     }
+
+
+def _kaggle(files):
+    def download(ref, folder):
+        for name, df in files.items():
+            df.to_csv(folder / name, index=False)
+
+    return download
+
+
+def test_kaggle_ref_runs_end_to_end(cars_csv, tmp_path):
+    cars = pd.read_csv(cars_csv)
+    result = harness.run(
+        RunConfig(dataset="owner/cars", target="price"),
+        tmp_path / "runs",
+        "k1",
+        downloader=_kaggle({"cars.csv": cars}),
+    )
+
+    assert result.status == "completed"
+    manifest = json.loads((result.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert (manifest["kind"], manifest["kaggle_ref"]) == ("kaggle", "owner/cars")
+    assert "Kaggle: `owner/cars`" in (result.run_dir / "report.md").read_text(encoding="utf-8")
+
+
+def test_kaggle_dataset_with_several_csvs_needs_input(cars_csv, tmp_path):
+    cars = pd.read_csv(cars_csv)
+    result = harness.run(
+        RunConfig(dataset="owner/cars", target="price"),
+        tmp_path / "runs",
+        "k2",
+        downloader=_kaggle({"train.csv": cars, "test.csv": cars}),
+    )
+
+    assert result.status == "needs_input"
+    assert "owner/cars/<file.csv>" in result.summary["message"]
+
+
+def test_missing_kaggle_token_is_a_configuration_failure(tmp_path):
+    def no_token(ref, folder):
+        raise datasets.DatasetError("configuration", "Kaggle isn't set up.")
+
+    result = harness.run(
+        RunConfig(dataset="owner/cars", target="price"), tmp_path / "runs", "k3", no_token
+    )
+
+    assert result.summary["failure_class"] == "configuration"
+
+
+def test_windows_1252_csv_is_read_and_recorded(tmp_path):
+    # Byte 0x96 is an en dash in cp1252 and invalid in UTF-8, like Kaggle files saved by Excel.
+    dash = b"\x96"
+    sizes = [(i * 7) % 40 + 1 for i in range(40)]
+    lines = [b"size,doors,price"]
+    lines += [
+        f"{s},".encode() + (b"2" if s % 2 else b"4") + dash + f"door,{1000 + 25 * s}".encode()
+        for s in sizes
+    ]
+    path = tmp_path / "excel.csv"
+    path.write_bytes(b"\n".join(lines) + b"\n")
+
+    result = _run(tmp_path, path, target="price")
+
+    assert result.status != "failed", result.summary.get("message")
+    assert result.summary["profile"]["categorical_columns"] == ["doors"]
+    manifest = json.loads((result.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["encoding"] == "cp1252"
+
+
+def test_report_lists_profiling_recommendations(tmp_path):
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=60)
+    # A long right tail, so profiling recommends a log target.
+    df = pd.DataFrame({"x": x, "y": np.exp(2 * x + rng.normal(scale=0.2, size=60)) * 1000})
+    result = _run(tmp_path, _csv(tmp_path, df), target="y")
+
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "## Recommendations from profiling" in report
+    assert "log1p" in report
