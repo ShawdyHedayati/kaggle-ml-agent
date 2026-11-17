@@ -20,9 +20,9 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `is_imbalanced` | `(profile: ProfileInput) -> bool` | Whether the minority class is under the imbalance line, scaled for multi-class. |
 | `offline_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | Fixed rules, deterministic. |
 | `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError` pointing at `agenerate_plan`. |
-| `agenerate_plan` | `async (profile, config, feedback=None, model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
-| `live_plan` | `async (profile, config, model, feedback=None) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
-| `build_plan_prompt` | `(profile, config, feedback=None) -> str` | The user prompt: profile facts and any reviewer feedback. |
+| `agenerate_plan` | `async (profile, config, feedback=(), model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
+| `live_plan` | `async (profile, config, model, feedback=()) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
+| `build_plan_prompt` | `(profile, config, feedback=()) -> str` | The user prompt: profile facts and every earlier review, oldest first. |
 | `with_backoff` | `async (call, *, max_attempts=4, base_delay=1.0) -> T` | NFR-2 retry with exponential backoff. |
 | `review_plan` | `(plan, profile, config, iteration=0) -> SupervisorReview` | Plan gate (FR-008). |
 | `review_pre_execution` | `(dataset_path, plan) -> SupervisorReview` | Pre-execution gate. Reads the CSV header only. |
@@ -187,3 +187,4 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   fold-stability check in the outcome gate
 - 2026-10-30: compare metric has to be one Area C reports (#22)
 - 2026-11-10: live planner with reviewer feedback in the prompt, and backoff (NFR-2)
+- 2026-11-17: planner prompt gets every earlier review, not just the last

@@ -11,7 +11,7 @@ The planner returns typed plan objects only. It never fits models or edits data.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -30,7 +30,7 @@ from .llm_models import (
     SplitPolicy,
     TaskFraming,
 )
-from .models import RunConfig, SupervisorReview, TaskType
+from .models import Decision, RunConfig, SupervisorReview, TaskType
 
 
 class ProfileInput(BaseModel):
@@ -233,7 +233,7 @@ def _columns(names: list[str]) -> str:
 def build_plan_prompt(
     profile: ProfileInput,
     config: RunConfig,
-    feedback: SupervisorReview | None = None,
+    feedback: Sequence[SupervisorReview] = (),
 ) -> str:
     """Write the dataset facts, and any reviewer feedback, as the planner's prompt.
 
@@ -242,7 +242,8 @@ def build_plan_prompt(
     Args:
         profile: The dataset profile.
         config: The run config, for the seed.
-        feedback: The plan gate's review of the last plan, if it sent one back.
+        feedback: Reviews of earlier plans, oldest first. Accepted ones are
+            skipped, since the gates add evidence on ACCEPT too.
 
     Returns:
         The user prompt.
@@ -264,12 +265,21 @@ def build_plan_prompt(
             lines.append(f"Smallest class: {profile.minority_class_fraction:.0%} of rows")
 
     # Tommy's point: tell the model what the gate found and let it fix the plan.
-    if feedback is not None and feedback.evidence:
-        lines += ["", "A reviewer sent back your last plan. What they found:"]
-        lines += [f"- {e}" for e in feedback.evidence]
-        if feedback.recommendations:
-            lines += ["What they suggest:"]
-            lines += [f"- {r}" for r in feedback.recommendations]
+    # Every round goes in, not just the last. With only the last one, a model can
+    # fix the CV strategy in round 2 and undo the scaling it fixed in round 1.
+    rounds = [r for r in feedback if r.decision is not Decision.ACCEPT and r.evidence]
+    if rounds:
+        lines += [
+            "",
+            "A reviewer sent back your earlier plans. Fix everything below. "
+            "Do not undo a fix from an earlier round.",
+        ]
+        for n, review in enumerate(rounds, start=1):
+            lines += [f"Round {n}, what they found:"]
+            lines += [f"- {e}" for e in review.evidence]
+            if review.recommendations:
+                lines += ["What they suggest:"]
+                lines += [f"- {r}" for r in review.recommendations]
     return "\n".join(lines)
 
 
@@ -277,7 +287,7 @@ async def live_plan(
     profile: ProfileInput,
     config: RunConfig,
     model: Model | str,
-    feedback: SupervisorReview | None = None,
+    feedback: Sequence[SupervisorReview] = (),
     *,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> ExecutionPlan:
@@ -290,7 +300,7 @@ async def live_plan(
         profile: The dataset profile.
         config: The run config.
         model: A pydantic-ai model or model name.
-        feedback: The plan gate's review of the last plan, if any.
+        feedback: The plan gate's reviews of earlier plans, oldest first.
         sleep: Passed to `with_backoff`.
 
     Returns:
@@ -330,7 +340,7 @@ def generate_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
 async def agenerate_plan(
     profile: ProfileInput,
     config: RunConfig,
-    feedback: SupervisorReview | None = None,
+    feedback: Sequence[SupervisorReview] = (),
     model: Model | str | None = None,
 ) -> ExecutionPlan:
     """Entry point the graph's Plan node awaits.
@@ -341,7 +351,7 @@ async def agenerate_plan(
     Args:
         profile: The dataset profile.
         config: The run config.
-        feedback: The plan gate's review of the last plan, if it sent one back.
+        feedback: The plan gate's reviews of earlier plans, oldest first.
         model: A pydantic-ai model or model name for the live planner.
 
     Returns:
