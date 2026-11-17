@@ -201,3 +201,18 @@ def test_plan_gate_still_catches_a_tiny_class_in_multi_class(churn_profile, conf
     plan = offline_plan(ten_classes, config)
     plan.cv.strategy = "KFold"
     assert review_plan(plan, ten_classes, config).decision is Decision.REVISE
+
+
+def test_plan_gate_catches_a_first_metric_evaluate_does_not_report(churn_profile, config):
+    """#22. The outcome gate compares on this, so Area C has to report it."""
+    plan = offline_plan(churn_profile, config)
+    plan.cv.scoring = ["neg_log_loss", "accuracy", "f1_macro"]
+    review = review_plan(plan, churn_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("doesn't report" in e for e in review.evidence)
+
+
+def test_plan_gate_allows_roc_auc_first_on_imbalanced_data(churn_profile, config):
+    plan = offline_plan(churn_profile, config)
+    plan.cv.scoring = ["roc_auc", "accuracy", "f1_macro"]
+    assert review_plan(plan, churn_profile, config).decision is Decision.ACCEPT

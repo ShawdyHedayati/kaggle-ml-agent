@@ -69,9 +69,11 @@ jobs:
     name: pr-title
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: read
     steps:
-      - uses: amannn/action-semantic-pull-request@v5
+      - uses: actions/checkout@v4
+      # Same checker as the commit-msg hook, so allowed types can't drift.
+      # Title goes through env, never inlined into the script (injection-safe).
+      - name: PR title is a Conventional Commit
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/check_commit_msg.py --pr-title "$PR_TITLE"
