@@ -44,6 +44,7 @@ stateDiagram-v2
     prepare_and_search --> evaluate
     evaluate --> review_result
     review_result --> plan: revise (R² < 0, error)
+    review_result --> rejected: reject / retries exhausted
     review_result --> persist: accept
     persist --> [*]
     rejected --> [*]
