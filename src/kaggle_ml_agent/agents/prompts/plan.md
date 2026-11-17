@@ -17,5 +17,5 @@ Things to think about:
 - Regression scoring needs an error metric and r2. Classification scoring needs
   accuracy and an F1 metric.
 
-Say why in each reason field. If a reviewer sent back an earlier plan, fix what they
-found and keep what they didn't mention.
+Say why in each reason field. If a reviewer sent back earlier plans, fix everything
+they found in every round and keep what they didn't mention.

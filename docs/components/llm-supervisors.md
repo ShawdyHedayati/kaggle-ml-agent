@@ -1,9 +1,8 @@
 # LLM Prompts & Supervisors
 
 - Owner: Area A (Bellarose)
-- Status: Partial. Offline planner, live planner, plan gate, pre-execution gate, and
-  outcome gate are implemented. The final-answer gate is not implemented, and the live
-  planner can't build a model from `--provider` yet.
+- Status: Partial. Offline planner, live planner, and all four gates are implemented.
+  The live planner can't build a model from `--provider` yet.
 - Requirements: FR-2.1, FR-2.2, FR-005, FR-006, FR-007, FR-008, FR-010, FR-011, FR-012,
   FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008, NFR-2
 
@@ -19,15 +18,19 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `ProfileInput` | pydantic model (`agents/plan_generator.py`) | The planner's view of the dataset profile. Same field names as Area C's `DatasetProfile`, plus `n_classes`. |
 | `is_imbalanced` | `(profile: ProfileInput) -> bool` | Whether the minority class is under the imbalance line, scaled for multi-class. |
 | `offline_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | Fixed rules, deterministic. |
+| `profile_input_from` | `(profile: DatasetProfile, framing: TaskInference) -> ProfileInput` | Planner input from Area C's results. Raises if the framing still needs confirming. |
 | `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError` pointing at `agenerate_plan`. |
-| `agenerate_plan` | `async (profile, config, feedback=None, model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
-| `live_plan` | `async (profile, config, model, feedback=None) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
-| `build_plan_prompt` | `(profile, config, feedback=None) -> str` | The user prompt: profile facts and any reviewer feedback. |
+| `agenerate_plan` | `async (profile, config, feedback=(), model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
+| `live_plan` | `async (profile, config, model, feedback=()) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
+| `build_plan_prompt` | `(profile, config, feedback=()) -> str` | The user prompt: profile facts and every earlier review, oldest first. |
 | `with_backoff` | `async (call, *, max_attempts=4, base_delay=1.0) -> T` | NFR-2 retry with exponential backoff. |
 | `review_plan` | `(plan, profile, config, iteration=0) -> SupervisorReview` | Plan gate (FR-008). |
 | `review_pre_execution` | `(dataset_path, plan) -> SupervisorReview` | Pre-execution gate. Reads the CSV header only. |
 | `EvaluationInput` | pydantic model (`agents/supervisors.py`) | Stand-in for Area C's `EvaluationReport`, same field names. Holds `MetricInput` and `CVScoreInput`. |
 | `review_outcome` | `(candidates, baseline, plan, config, iteration=0, errors=()) -> SupervisorReview` | Outcome gate (FR-6.1 gate 3). |
+| `FinalSummary` | pydantic model (`agents/supervisors.py`) | The claims the run makes at the end (best model, headline metric, scores, baseline) plus a plain-language `text`. |
+| `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary, for `provider="none"`. Call it after the outcome gate accepts. |
+| `review_final_answer` | `(summary, candidates, baseline, plan, outcome, config, iteration=0) -> SupervisorReview` | Final answer gate (FR-6.1 gate 4). |
 | `GATES` | `tuple[str, ...]` | `plan`, `pre_execution`, `outcome`, `final_answer`. |
 
 ## Inputs and outputs
@@ -130,6 +133,24 @@ throw it out. Fold variation is the overfitting signal instead.
 No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
 spent, the same as the plan gate.
 
+### Final answer gate (`review_final_answer`)
+Runs inside `persist`, before the summary is shown. Checks each claim in the
+`FinalSummary` against the evaluation results, so the report can't say something the
+numbers don't (FR-016):
+1. If the outcome gate didn't accept the run, `REJECT` straight away. There's no
+   result to present, and rewriting the summary won't change that.
+2. The summary's task type matches the plan.
+3. It leads with the compare metric. Leading with accuracy on a run graded on F1 gets
+   its own finding: that's the sponsor's accuracy trap, in the report.
+4. The model it calls best has the highest compare metric.
+5. The best and baseline scores match the results within `SCORE_TOLERANCE` (0.005), so
+   rounding is fine.
+6. The baseline is the one the plan named.
+7. The text names the best model.
+
+No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
+spent.
+
 ## Failure modes
 | Situation | What the caller sees |
 | -- | -- |
@@ -171,12 +192,14 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   locally or on the HPC) needs the `openai` extra for pydantic-ai, which is a
   `pyproject.toml` change and comes in its own PR.
 - There's no test against a real model yet.
-- The `final_answer` gate is not implemented.
+- The final summary is fixed-rule only. A live, model-written summary would go through
+  the same gate.
 - No train-vs-test check yet. The sponsor suggested using one only to make the
   agent try heavier regularization, not to fail a run. Area C's results don't include
   train scores yet.
 - The outcome gate isn't wired into the graph yet. That's Area B's `review_result` node.
-- `ProfileInput` is provisional until Area C's dataset profile lands.
+- `ProfileInput` stays the planner's own input. `profile_input_from` builds it from Area C's
+  `DatasetProfile` and `TaskInference` (ADR 0003).
 
 ## Changelog
 - 2026-09-29: scaffold created
@@ -187,3 +210,6 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   fold-stability check in the outcome gate
 - 2026-10-30: compare metric has to be one Area C reports (#22)
 - 2026-11-10: live planner with reviewer feedback in the prompt, and backoff (NFR-2)
+- 2026-11-17: `profile_input_from` builds the planner input from Area C's profile and framing
+- 2026-11-17: planner prompt gets every earlier review, not just the last
+- 2026-11-17: final answer gate and the offline summary
