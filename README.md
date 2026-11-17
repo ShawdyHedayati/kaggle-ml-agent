@@ -29,6 +29,7 @@ mise run demo                   # offline run on the bundled fixture
 | `mise run fmt` | Auto-fix lint and formatting |
 | `mise run test` | Offline unit + integration tests with coverage |
 | `mise run demo` | Offline end-to-end demo |
+| `mise run demo-datasets` | Same pipeline on five datasets, one line each |
 | `mise run check` | Everything CI runs. Run before every PR. |
 
 CLI directly: `uv run agent_cli.py --dataset <path|kaggle-ref> --target price --provider ollama`
