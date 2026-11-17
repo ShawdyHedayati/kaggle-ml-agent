@@ -15,7 +15,12 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
+from sklearn.preprocessing import (
+    FunctionTransformer,
+    OneHotEncoder,
+    OrdinalEncoder,
+    StandardScaler,
+)
 
 from kaggle_ml_agent.agents.models import TaskType
 
@@ -36,6 +41,16 @@ def _numeric_steps(config: PreprocessingConfig) -> Pipeline:
     return Pipeline(steps)
 
 
+def _as_object(X: pd.DataFrame) -> pd.DataFrame:
+    """Cast categorical features to object dtype before imputing.
+
+    `profile_dataset` treats bool columns as categorical, but SimpleImputer rejects
+    bool dtype. This is a module-level function, not a lambda, so fitted pipelines
+    can still be pickled.
+    """
+    return X.astype(object)
+
+
 def _categorical_steps(config: PreprocessingConfig) -> Pipeline:
     impute = SimpleImputer(strategy=config.categorical_imputation, fill_value=MISSING_CATEGORY)
     encoder: OneHotEncoder | OrdinalEncoder
@@ -46,7 +61,13 @@ def _categorical_steps(config: PreprocessingConfig) -> Pipeline:
         encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
     else:
         encoder = OrdinalEncoder(handle_unknown="error")
-    return Pipeline([("impute", impute), ("encode", encoder)])
+    return Pipeline(
+        [
+            ("to_object", FunctionTransformer(_as_object, feature_names_out="one-to-one")),
+            ("impute", impute),
+            ("encode", encoder),
+        ]
+    )
 
 
 @register_tool("build_preprocessor")

@@ -134,7 +134,8 @@ The output lists the feature roles and excluded columns from the profile.
 ### `build_preprocessor`
 - Numeric: `SimpleImputer` (median, mean, or constant 0), then `StandardScaler` when
   `apply_scaling` is set.
-- Categorical: `SimpleImputer` (most frequent, or constant `__missing__`), then
+- Categorical: cast to object dtype (so bool columns, which profiling treats as
+  categorical, are accepted), then `SimpleImputer` (most frequent, or constant `__missing__`), then
   `OneHotEncoder(handle_unknown=...)` or `OrdinalEncoder`. Ordinal with "ignore"
   gives unseen categories the code -1.
 - Columns not listed are dropped. The result is unfitted.
@@ -278,3 +279,5 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   `search_and_fit`, `evaluate` and their result models (issue #9)
 - 2026-10-28: stratify recommendation scales its imbalance line with the class count,
   matching Area A; added `DatasetProfile.n_classes`
+- 2026-11-17: categorical pipeline casts to object before imputing, so bool feature
+  columns no longer crash `SimpleImputer` (PR #27 review)

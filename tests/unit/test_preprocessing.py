@@ -1,8 +1,13 @@
+import pickle
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from kaggle_ml_agent.agents.models import TaskType
+from kaggle_ml_agent.ml_tools.eda import profile_dataset
+from kaggle_ml_agent.ml_tools.framing import infer_task
+from kaggle_ml_agent.ml_tools.modeling import search_and_fit
 from kaggle_ml_agent.ml_tools.preprocessing import build_preprocessor, split_data
 from kaggle_ml_agent.ml_tools.schemas import PreprocessingConfig, TaskInference
 
@@ -68,6 +73,30 @@ def test_config_options_change_the_steps():
         .transform(pd.DataFrame({"c": ["new"]}))[0, 0]
         == -1
     )
+
+
+@pytest.mark.parametrize("encoding", ["one_hot", "ordinal"])
+def test_bool_feature_is_categorical_and_fits_end_to_end(encoding):
+    # Regression: SimpleImputer rejects bool dtype, so bool columns used to crash.
+    df = pd.DataFrame(
+        {"x": np.arange(40.0), "flag": [i % 2 == 0 for i in range(40)], "y": np.arange(40) * 1.5}
+    )
+    framing = infer_task(profile_dataset(df, target="y"))
+    assert framing.categorical_columns == ["flag"]
+    split = split_data(df, framing)
+    pre = build_preprocessor(
+        framing.numeric_columns,
+        framing.categorical_columns,
+        PreprocessingConfig(categorical_encoding=encoding),
+    )
+
+    fitted = search_and_fit(split, pre, "Ridge")
+    restored = pickle.loads(pickle.dumps(fitted.pipeline))  # noqa: S301 - our own bytes
+
+    np.testing.assert_allclose(
+        restored.predict(split.X_test), fitted.pipeline.predict(split.X_test)
+    )
+    assert any("flag" in name for name in restored[:-1].get_feature_names_out())
 
 
 @pytest.mark.parametrize(
