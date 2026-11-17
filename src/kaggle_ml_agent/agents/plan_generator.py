@@ -19,6 +19,7 @@ from pydantic_ai import Agent, NativeOutput
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.models import Model
 
+from ..ml_tools.schemas import DatasetProfile, TaskInference
 from .llm_models import (
     NEEDS_SCALING,
     Baseline,
@@ -36,8 +37,8 @@ from .models import RunConfig, SupervisorReview, TaskType
 class ProfileInput(BaseModel):
     """The part of the dataset profile the planner needs.
 
-    Kyle's DatasetProfile uses the same field names. n_classes isn't on it
-    directly, it's len(target.class_fractions).
+    Kyle's DatasetProfile uses the same field names. Build it from his
+    DatasetProfile and TaskInference with `profile_input_from`.
     """
 
     target_column: str
@@ -48,6 +49,50 @@ class ProfileInput(BaseModel):
     minority_class_fraction: float | None = None
     n_classes: int | None = None
     has_missing_values: bool = False
+
+
+def profile_input_from(profile: DatasetProfile, framing: TaskInference) -> ProfileInput:
+    """Build the planner's input from Area C's profile and task framing (ADR 0003).
+
+    Only summary facts carry over. DatasetProfile also holds column values in
+    `top_values`, and those stay out of the prompt (NFR-006).
+
+    Args:
+        profile: Output of `profile_dataset` with a target set.
+        framing: Output of `infer_task` for the same profile.
+
+    Returns:
+        The planner input.
+
+    Raises:
+        ValueError: If the framing still needs the user to confirm it, or the two
+            results name different targets.
+    """
+    # FR-6.2. An integer target with a few values could be classes or a count.
+    # The graph asks the user first, so the planner never plans on a guess.
+    if framing.needs_confirmation:
+        raise ValueError(
+            f"Task framing for '{framing.target_column}' needs the user to confirm it "
+            f"before planning: {framing.reason}"
+        )
+    # Catches the graph pairing a framing with the wrong profile.
+    if profile.target_column != framing.target_column:
+        raise ValueError(
+            f"Profile target '{profile.target_column}' doesn't match framing target "
+            f"'{framing.target_column}'."
+        )
+    # Task type and feature columns come from the framing since it has the final
+    # say on them. Class balance and row counts are only on the profile.
+    return ProfileInput(
+        target_column=framing.target_column,
+        task_type=framing.task_type,
+        numeric_columns=list(framing.numeric_columns),
+        categorical_columns=list(framing.categorical_columns),
+        n_rows=profile.n_rows,
+        minority_class_fraction=profile.minority_class_fraction,
+        n_classes=profile.n_classes,
+        has_missing_values=profile.has_missing_values,
+    )
 
 
 # Minority share that counts as imbalanced with two classes. Tommy OK'd it on 10/27.

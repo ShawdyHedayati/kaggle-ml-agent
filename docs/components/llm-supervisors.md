@@ -187,3 +187,4 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   fold-stability check in the outcome gate
 - 2026-10-30: compare metric has to be one Area C reports (#22)
 - 2026-11-10: live planner with reviewer feedback in the prompt, and backoff (NFR-2)
+- 2026-11-17: `profile_input_from` builds the planner input from Area C's profile and framing
