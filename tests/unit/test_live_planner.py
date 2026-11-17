@@ -80,10 +80,38 @@ def test_reviewer_feedback_goes_into_the_prompt(churn_profile, config):
     )
     seen = []
     model = _model_returning(offline_plan(churn_profile, config).model_dump_json(), seen=seen)
-    _run(live_plan(churn_profile, config, model, feedback=feedback, sleep=_no_wait))
+    _run(live_plan(churn_profile, config, model, feedback=[feedback], sleep=_no_wait))
     sent = _prompt_text(seen[0])
     assert "cv.strategy is KFold" in sent
     assert "Use StratifiedKFold" in sent
+
+
+def test_every_earlier_review_goes_into_the_prompt_in_order(churn_profile, config):
+    """Round 1's fix has to stay in front of the model while it fixes round 2."""
+    scaling = SupervisorReview(
+        gate="plan",
+        decision=Decision.REVISE,
+        evidence=["LogisticRegression needs scaling but preprocessing.scale is off"],
+    )
+    cv = SupervisorReview(
+        gate="plan",
+        decision=Decision.REVISE,
+        evidence=["Minority class is 11% of rows but cv.strategy is KFold"],
+    )
+    prompt = build_plan_prompt(churn_profile, config, [scaling, cv])
+    assert prompt.index("Round 1") < prompt.index("scaling") < prompt.index("Round 2")
+    assert prompt.index("Round 2") < prompt.index("cv.strategy is KFold")
+    assert "Do not undo a fix" in prompt
+
+
+def test_accepted_reviews_stay_out_of_the_prompt(churn_profile, config):
+    """The gates add evidence on ACCEPT too, so it can't be read as a send-back."""
+    accepted = SupervisorReview(
+        gate="plan",
+        decision=Decision.ACCEPT,
+        evidence=["2 candidates against DummyClassifier"],
+    )
+    assert "reviewer" not in build_plan_prompt(churn_profile, config, [accepted])
 
 
 def test_prompt_has_profile_facts_and_no_feedback_section_by_default(churn_profile, config):
