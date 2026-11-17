@@ -1,0 +1,184 @@
+"""Leakage-safe preprocessing and the train/test split.
+
+Owner: Area C (Kyle).
+Requirements: FR-009 (leakage-safe preprocessing), FR-010 (transformations),
+FR-011 (data split), NFR-002 (no leakage), NFR-004 (seed 42).
+
+`build_preprocessor` returns an unfitted transformer. It is only ever fitted inside a
+Pipeline on training rows (see `modeling.search_and_fit`), never on the full data.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    FunctionTransformer,
+    OneHotEncoder,
+    OrdinalEncoder,
+    StandardScaler,
+)
+
+from kaggle_ml_agent.agents.models import TaskType
+
+from .registry import register_tool
+from .schemas import DataSplit, PreprocessingConfig, SplitSummary, TaskInference
+
+DEFAULT_SEED = 42
+DEFAULT_TEST_SIZE = 0.2
+# Placeholder for a missing category when `categorical_imputation="constant"`.
+MISSING_CATEGORY = "__missing__"
+
+
+def _numeric_steps(config: PreprocessingConfig) -> Pipeline:
+    impute = SimpleImputer(strategy=config.numeric_imputation, fill_value=0)
+    steps: list[tuple[str, object]] = [("impute", impute)]
+    if config.apply_scaling:
+        steps.append(("scale", StandardScaler()))
+    return Pipeline(steps)
+
+
+def _as_object(X: pd.DataFrame) -> pd.DataFrame:
+    """Cast categorical features to object dtype before imputing.
+
+    `profile_dataset` treats bool columns as categorical, but SimpleImputer rejects
+    bool dtype. This is a module-level function, not a lambda, so fitted pipelines
+    can still be pickled.
+    """
+    return X.astype(object)
+
+
+def _categorical_steps(config: PreprocessingConfig) -> Pipeline:
+    impute = SimpleImputer(strategy=config.categorical_imputation, fill_value=MISSING_CATEGORY)
+    encoder: OneHotEncoder | OrdinalEncoder
+    if config.categorical_encoding == "one_hot":
+        encoder = OneHotEncoder(handle_unknown=config.unknown_category_handling)
+    elif config.unknown_category_handling == "ignore":
+        # OrdinalEncoder has no "ignore"; unseen categories get their own code instead.
+        encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
+    else:
+        encoder = OrdinalEncoder(handle_unknown="error")
+    return Pipeline(
+        [
+            ("to_object", FunctionTransformer(_as_object, feature_names_out="one-to-one")),
+            ("impute", impute),
+            ("encode", encoder),
+        ]
+    )
+
+
+@register_tool("build_preprocessor")
+def build_preprocessor(
+    numeric_columns: list[str],
+    categorical_columns: list[str],
+    config: PreprocessingConfig | None = None,
+) -> ColumnTransformer:
+    """Build the FR-010 preprocessing for the given feature roles.
+
+    Numeric columns are imputed and, when `config.apply_scaling` is set, standardized.
+    Categorical columns are cast to object (so bool columns work), imputed and
+    encoded. Columns not listed are dropped.
+
+    Args:
+        numeric_columns: Numeric features, usually `TaskInference.numeric_columns`.
+        categorical_columns: Categorical features.
+        config: Imputation, encoding, unknown-category and scaling choices. Defaults
+            to median / most frequent / one-hot / ignore / scaled.
+
+    Returns:
+        An unfitted ColumnTransformer. Fit it inside a Pipeline on training data only.
+
+    Raises:
+        ValueError: If no feature columns are given or a column is in both lists.
+    """
+    config = config or PreprocessingConfig()
+    if not numeric_columns and not categorical_columns:
+        raise ValueError("build_preprocessor needs at least one feature column.")
+    overlap = sorted(set(numeric_columns) & set(categorical_columns))
+    if overlap:
+        raise ValueError(f"Columns listed as both numeric and categorical: {overlap}")
+    transformers: list[tuple[str, Pipeline, list[str]]] = []
+    if numeric_columns:
+        transformers.append(("numeric", _numeric_steps(config), list(numeric_columns)))
+    if categorical_columns:
+        transformers.append(("categorical", _categorical_steps(config), list(categorical_columns)))
+    return ColumnTransformer(transformers, remainder="drop")
+
+
+def _can_stratify(y: pd.Series, test_size: float) -> str | None:
+    counts = y.value_counts()
+    if counts.min() < 2:
+        return f"class {counts.idxmin()!r} has only {counts.min()} row"
+    n_test = round(len(y) * test_size)
+    if n_test < len(counts):
+        return f"test set of {n_test} rows is smaller than the {len(counts)} classes"
+    return None
+
+
+@register_tool("split_data")
+def split_data(
+    df: pd.DataFrame,
+    framing: TaskInference,
+    test_size: float = DEFAULT_TEST_SIZE,
+    seed: int = DEFAULT_SEED,
+    stratify: bool | None = None,
+) -> DataSplit:
+    """Split features and target into train and test sets with a recorded policy.
+
+    Rows with a missing target are dropped first and counted. Classification is
+    stratified by default when every class has at least two rows (FR-011).
+
+    Args:
+        df: The full dataset. Not modified.
+        framing: Output of `infer_task`; supplies the target and feature columns.
+        test_size: Fraction of rows held out for the test set.
+        seed: `random_state` for the split (NFR-004).
+        stratify: Force stratification on or off. None means "classification only".
+
+    Returns:
+        A `DataSplit` holding the four frames and a `SplitSummary`.
+
+    Raises:
+        ValueError: If `test_size` is not between 0 and 1, columns are missing,
+            stratification is forced but impossible, or too few rows remain.
+    """
+    if not 0 < test_size < 1:
+        raise ValueError(f"test_size must be between 0 and 1, got {test_size}")
+    features = [*framing.numeric_columns, *framing.categorical_columns]
+    missing = [c for c in [*features, framing.target_column] if c not in df.columns]
+    if missing:
+        raise ValueError(f"Columns from the framing are not in the data: {missing}")
+
+    has_target = df[framing.target_column].notna()
+    X = df.loc[has_target, features]
+    y = df.loc[has_target, framing.target_column]
+    if len(y) < 4:
+        raise ValueError(f"Only {len(y)} rows have a target; need at least 4 to split.")
+
+    is_classification = framing.task_type is TaskType.CLASSIFICATION
+    want = is_classification if stratify is None else stratify
+    problem = _can_stratify(y, test_size) if want else None
+    if problem and stratify:
+        raise ValueError(f"Cannot stratify: {problem}.")
+    stratified = want and problem is None
+    note = f"not stratified: {problem}" if problem else None
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=seed, stratify=y if stratified else None
+    )
+    summary = SplitSummary(
+        target_column=framing.target_column,
+        task_type=framing.task_type,
+        feature_columns=features,
+        n_train=len(X_train),
+        n_test=len(X_test),
+        n_dropped_missing_target=int((~has_target).sum()),
+        test_size=test_size,
+        random_state=seed,
+        stratified=stratified,
+        note=note,
+    )
+    return DataSplit(X_train, X_test, y_train, y_test, summary)

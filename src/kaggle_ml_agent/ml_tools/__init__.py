@@ -3,6 +3,9 @@
 Modules:
     eda: load_csv, coerce_numeric_columns, profile_dataset (FR-003, FR-004).
     framing: infer_task (FR-005).
+    preprocessing: build_preprocessor, split_data (FR-009 to FR-011).
+    modeling: build_baseline, search_and_fit (FR-007, FR-012, FR-013).
+    metrics: evaluate (FR-014).
     schemas: typed results the tools return.
     registry: @register_tool extension point used by the graph (and later FastMCP).
 
@@ -11,6 +14,6 @@ and `registry.list_tools()` shows all of them. Keep everything pure and callable
 without the graph.
 """
 
-from . import eda, framing
+from . import eda, framing, metrics, modeling, preprocessing
 
-__all__ = ["eda", "framing"]
+__all__ = ["eda", "framing", "metrics", "modeling", "preprocessing"]

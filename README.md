@@ -49,6 +49,9 @@ src/kaggle_ml_agent/
   ml_tools/
     eda.py                load, coerce, profile (EDA)        (C: Kyle)
     framing.py            regression vs classification       (C: Kyle)
+    preprocessing.py      preprocessor + train/test split    (C: Kyle)
+    modeling.py           baselines, bounded CV search       (C: Kyle)
+    metrics.py            test-set metrics                   (C: Kyle)
     schemas.py            typed tool results                 (C: Kyle)
     registry.py           tool registration / extension pt   (C: Kyle)
   memory/
