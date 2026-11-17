@@ -13,13 +13,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 from pydantic_ai import Agent, NativeOutput
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.models import Model
 
-from ..ml_tools.schemas import DatasetProfile, TaskInference
 from .llm_models import (
     NEEDS_SCALING,
     Baseline,
@@ -32,6 +32,10 @@ from .llm_models import (
     TaskFraming,
 )
 from .models import RunConfig, SupervisorReview, TaskType
+
+if TYPE_CHECKING:
+    # Annotations only, so importing the planner doesn't load all of Area C's tools.
+    from kaggle_ml_agent.ml_tools.schemas import DatasetProfile, TaskInference
 
 
 class ProfileInput(BaseModel):
@@ -69,7 +73,7 @@ def profile_input_from(profile: DatasetProfile, framing: TaskInference) -> Profi
             results name different targets.
     """
     # FR-6.2. An integer target with a few values could be classes or a count.
-    # The graph asks the user first, so the planner never plans on a guess.
+    # The graph asks the user before planning.
     if framing.needs_confirmation:
         raise ValueError(
             f"Task framing for '{framing.target_column}' needs the user to confirm it "

@@ -19,6 +19,7 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `ProfileInput` | pydantic model (`agents/plan_generator.py`) | The planner's view of the dataset profile. Same field names as Area C's `DatasetProfile`, plus `n_classes`. |
 | `is_imbalanced` | `(profile: ProfileInput) -> bool` | Whether the minority class is under the imbalance line, scaled for multi-class. |
 | `offline_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | Fixed rules, deterministic. |
+| `profile_input_from` | `(profile: DatasetProfile, framing: TaskInference) -> ProfileInput` | Planner input from Area C's results. Raises if the framing still needs confirming. |
 | `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError` pointing at `agenerate_plan`. |
 | `agenerate_plan` | `async (profile, config, feedback=None, model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
 | `live_plan` | `async (profile, config, model, feedback=None) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
@@ -176,7 +177,8 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   agent try heavier regularization, not to fail a run. Area C's results don't include
   train scores yet.
 - The outcome gate isn't wired into the graph yet. That's Area B's `review_result` node.
-- `ProfileInput` is provisional until Area C's dataset profile lands.
+- `ProfileInput` stays the planner's own input. `profile_input_from` builds it from Area C's
+  `DatasetProfile` and `TaskInference` (ADR 0003).
 
 ## Changelog
 - 2026-09-29: scaffold created
