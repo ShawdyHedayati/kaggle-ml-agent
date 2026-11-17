@@ -79,7 +79,8 @@ def build_preprocessor(
     """Build the FR-010 preprocessing for the given feature roles.
 
     Numeric columns are imputed and, when `config.apply_scaling` is set, standardized.
-    Categorical columns are imputed and encoded. Columns not listed are dropped.
+    Categorical columns are cast to object (so bool columns work), imputed and
+    encoded. Columns not listed are dropped.
 
     Args:
         numeric_columns: Numeric features, usually `TaskInference.numeric_columns`.

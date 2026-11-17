@@ -134,10 +134,10 @@ The output lists the feature roles and excluded columns from the profile.
 ### `build_preprocessor`
 - Numeric: `SimpleImputer` (median, mean, or constant 0), then `StandardScaler` when
   `apply_scaling` is set.
-- Categorical: cast to object dtype (so bool columns, which profiling treats as
-  categorical, are accepted), then `SimpleImputer` (most frequent, or constant `__missing__`), then
-  `OneHotEncoder(handle_unknown=...)` or `OrdinalEncoder`. Ordinal with "ignore"
-  gives unseen categories the code -1.
+- Categorical: cast to object dtype (profiling treats bool columns as categorical,
+  and `SimpleImputer` rejects bool), then `SimpleImputer` (most frequent, or constant
+  `__missing__`), then `OneHotEncoder(handle_unknown=...)` or `OrdinalEncoder`.
+  Ordinal with "ignore" gives unseen categories the code -1.
 - Columns not listed are dropped. The result is unfitted.
 
 ### `split_data`
@@ -235,8 +235,9 @@ from the split, so one `--seed` controls the whole run.
 - `tests/unit/test_framing.py`: every framing rule in the table above, overrides,
   and every refusal.
 - `tests/unit/test_preprocessing.py`: default and configured steps, unknown
-  categories, split sizes and dropped targets, seeding, stratification and its
-  fallback, invalid input.
+  categories, a bool feature through profile to `search_and_fit` (one-hot and
+  ordinal) with a pickle round trip, split sizes and dropped targets, seeding,
+  stratification and its fallback, invalid input.
 - `tests/unit/test_modeling.py`: baselines, the allow-list, best params and fold
   scores, model beats baseline, reproducibility, budget and parameter checks, and a
   leakage check (NFR-002): the fitted imputer's median equals the training median,
@@ -263,7 +264,9 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   (spike 0001), but it is under Could in `scope.md`.
 - Group-aware and time-aware CV are not supported (`GroupKFold` in Area A's plan
   schema has no implementation here).
-- LightGBM is in Area A's estimator list but not on this allow-list yet.
+- LightGBM is in Area A's estimator list and the live planner prompt, but not on
+  this allow-list yet. A plan that picks it fails in `search_and_fit` with a
+  `ValueError` listing the allowed estimators.
 - Model comparison, fold-variation diagnostics and over/underfitting flags (FR-015)
   are not implemented.
 
