@@ -1,7 +1,8 @@
 """Baselines and the bounded CV search on the full pipeline.
 
 Owner: Area C (Kyle).
-Requirements: FR-007 (baselines), FR-012 (CV plan), FR-013 (fit and predict),
+Requirements: FR-007 (baselines), FR-010 (target transform), FR-012 (CV plan),
+FR-013 (fit and predict),
 NFR-002 (search runs on the whole pipeline), NFR-003 (bounded choices),
 NFR-004 (seed 42), NFR-009 (search budget).
 
@@ -14,8 +15,9 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 from sklearn.base import BaseEstimator, clone
-from sklearn.compose import ColumnTransformer
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import Lasso, LogisticRegression, Ridge
@@ -25,7 +27,7 @@ from sklearn.pipeline import Pipeline
 from kaggle_ml_agent.agents.models import TaskType
 
 from .registry import register_tool
-from .schemas import CVScore, DataSplit, FitResult, FittedModel, ParamValue
+from .schemas import CVScore, DataSplit, FitResult, FittedModel, ParamValue, TargetTransform
 
 # The calibration's search budget: at most 10 combinations, 3-fold CV by default.
 MAX_PARAM_COMBINATIONS = 10
@@ -99,13 +101,32 @@ def build_baseline(task: TaskType) -> str:
 
 
 def _prefixed_grid(
-    estimator: BaseEstimator, param_grid: dict[str, list[ParamValue]]
+    estimator: BaseEstimator, param_grid: dict[str, list[ParamValue]], prefix: str = "model__"
 ) -> dict[str, list[ParamValue]]:
     valid = set(estimator.get_params())
     unknown = sorted(k for k in param_grid if k.removeprefix("model__") not in valid)
     if unknown:
         raise ValueError(f"Unknown parameters for {type(estimator).__name__}: {unknown}")
-    return {f"model__{k.removeprefix('model__')}": list(v) for k, v in param_grid.items()}
+    return {f"{prefix}{k.removeprefix('model__')}": list(v) for k, v in param_grid.items()}
+
+
+def _with_target_transform(
+    model: BaseEstimator, transform: TargetTransform, split: DataSplit
+) -> BaseEstimator:
+    """Wrap a regressor so it learns log1p(y) and predicts back on y's scale."""
+    if transform == "none":
+        return model
+    if split.summary.task_type is not TaskType.REGRESSION:
+        raise ValueError(f"target_transform={transform!r} only applies to regression.")
+    low = float(split.y_train.min())
+    if low <= -1:
+        raise ValueError(
+            f"target_transform='log1p' needs every target above -1; the training minimum is {low}."
+        )
+    # check_inverse=False: expm1(log1p(y)) == y up to float error, no need to sample it.
+    return TransformedTargetRegressor(
+        regressor=model, func=np.log1p, inverse_func=np.expm1, check_inverse=False
+    )
 
 
 def _cv_scores(search: GridSearchCV, scoring: list[str], folds: int) -> dict[str, CVScore]:
@@ -133,11 +154,16 @@ def search_and_fit(
     cv_folds: int = DEFAULT_CV_FOLDS,
     scoring: list[str] | None = None,
     max_combinations: int = MAX_PARAM_COMBINATIONS,
+    target_transform: TargetTransform = "none",
 ) -> FittedModel:
     """Grid-search preprocessing + estimator together, then refit on all training rows.
 
     The search runs on the whole Pipeline, so imputers, encoders and scalers are fit
     on each CV training fold only (FR-012, NFR-002). Only `split.X_train` is used.
+
+    With `target_transform="log1p"` the regressor is fit on `log1p(y)` inside a
+    `TransformedTargetRegressor`, and predictions are turned back with `expm1`, so CV
+    scores, test metrics and predictions are all on the target's original scale.
 
     Args:
         split: Output of `split_data`. Its task type and seed are reused.
@@ -150,6 +176,8 @@ def search_and_fit(
             MAE/RMSE/R² for regression and balanced accuracy/accuracy/F1 for
             classification.
         max_combinations: Search budget (NFR-009).
+        target_transform: `"none"` or `"log1p"` (regression only), usually
+            `PreprocessingConfig.target_transform`.
 
     Returns:
         The refit pipeline and a `FitResult` with the best parameters and per-fold
@@ -157,14 +185,18 @@ def search_and_fit(
 
     Raises:
         ValueError: If the estimator is not allowed, a parameter is unknown, the grid
-            is over budget, or `cv_folds` is under 2.
+            is over budget, `cv_folds` is under 2, or the target transform doesn't
+            fit the task or the target (log1p needs every target above -1).
     """
     task = split.summary.task_type
     seed = split.summary.random_state
     if cv_folds < 2:
         raise ValueError(f"cv_folds must be at least 2, got {cv_folds}")
-    model = make_estimator(estimator, task, seed)
-    grid = _prefixed_grid(model, param_grid or {})
+    base_model = make_estimator(estimator, task, seed)
+    model = _with_target_transform(base_model, target_transform, split)
+    # The wrapper nests the regressor's parameters one level down.
+    prefix = "model__" if model is base_model else "model__regressor__"
+    grid = _prefixed_grid(base_model, param_grid or {}, prefix)
     n_combinations = len(ParameterGrid(grid))
     if n_combinations > max_combinations:
         raise ValueError(
@@ -184,7 +216,7 @@ def search_and_fit(
     search.fit(split.X_train, split.y_train)
     elapsed = time.perf_counter() - started
 
-    best_params = {k.removeprefix("model__"): v for k, v in search.best_params_.items()}
+    best_params = {k.removeprefix(prefix): v for k, v in search.best_params_.items()}
     result = FitResult(
         estimator=estimator,
         task_type=task,
@@ -194,6 +226,7 @@ def search_and_fit(
         cv_folds=cv_folds,
         primary_metric=_score_name(scorers[0]),
         cv_scores=_cv_scores(search, scorers, cv_folds),
+        target_transform=target_transform,
         fit_seconds=round(elapsed, 3),
     )
     return FittedModel(pipeline=search.best_estimator_, result=result)

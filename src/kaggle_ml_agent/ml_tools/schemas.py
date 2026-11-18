@@ -116,6 +116,8 @@ NumericImputation = Literal["median", "mean", "constant"]
 CategoricalImputation = Literal["most_frequent", "constant"]
 CategoricalEncoding = Literal["one_hot", "ordinal"]
 UnknownHandling = Literal["ignore", "error"]
+ScalingMethod = Literal["standard", "quantile"]
+TargetTransform = Literal["none", "log1p"]
 ParamValue = str | int | float | bool | None
 
 
@@ -127,6 +129,12 @@ class PreprocessingConfig(BaseModel):
     categorical_encoding: CategoricalEncoding = "one_hot"
     unknown_category_handling: UnknownHandling = "ignore"
     apply_scaling: bool = True
+    # Only used when apply_scaling is True. "quantile" maps each numeric column to a
+    # normal distribution, which tames heavy tails and outliers.
+    scaling_method: ScalingMethod = "standard"
+    # Regression only. Not part of the ColumnTransformer (that only sees X); pass it
+    # to `search_and_fit(target_transform=...)`.
+    target_transform: TargetTransform = "none"
 
 
 class SplitSummary(BaseModel):
@@ -174,6 +182,8 @@ class FitResult(BaseModel):
     cv_folds: int
     primary_metric: str
     cv_scores: dict[str, CVScore]
+    # "log1p" means the model was fit on log1p(y); scores are still on y's scale.
+    target_transform: TargetTransform = "none"
     fit_seconds: float
 
 

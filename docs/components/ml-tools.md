@@ -46,7 +46,7 @@ downloading data (Area E). It never executes LLM-generated code.
 | `split_data` | `(df, framing: TaskInference, test_size=0.2, seed=42, stratify: bool \| None = None) -> DataSplit` | FR-011. |
 | `build_baseline` | `(task: TaskType) -> str` | `DummyRegressor` or `DummyClassifier` (FR-007). |
 | `make_estimator` | `(name: str, task: TaskType, seed: int = 42) -> BaseEstimator` | Allow-list lookup. Not a registered tool. |
-| `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10) -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). |
+| `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10, target_transform="none") -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). |
 | `evaluate` | `(fitted: FittedModel, split: DataSplit) -> EvaluationReport` | FR-014 test metrics. |
 | `EvaluationReport.value` | `(name: str) -> float \| None` | Metric lookup helper. |
 
@@ -70,10 +70,10 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 | `ColumnProfile` | `kind` (numeric / categorical / datetime), missingness, `n_unique`, `is_constant`, `is_identifier_like`, `is_numeric_like_text`, `parse_failures`, numeric stats (mean, std, min, max, skew, IQR outlier count), `top_values` |
 | `TargetProfile` | `kind`, `n_missing`, `n_unique`, `is_integer_valued`, `is_numeric_like_text`, `skew`, `class_fractions`, `minority_class_fraction` |
 | `TaskInference` | `task_type`, `target_column`, `needs_confirmation`, `reason`, `evidence`, `numeric_columns`, `categorical_columns`, `excluded_columns` |
-| `PreprocessingConfig` | `numeric_imputation`, `categorical_imputation`, `categorical_encoding`, `unknown_category_handling`, `apply_scaling`. Same option names as Area A's `PreprocessingPlan` (minus `scaling_reason`). |
+| `PreprocessingConfig` | `numeric_imputation`, `categorical_imputation`, `categorical_encoding`, `unknown_category_handling`, `apply_scaling`, `scaling_method` (`standard` / `quantile`), `target_transform` (`none` / `log1p`). Same option names as Area A's `PreprocessingPlan` (minus `scaling_reason`); `scaling_method` and `target_transform` are new and not in the plan schema yet. |
 | `SplitSummary` | `target_column`, `task_type`, `feature_columns`, `n_train`, `n_test`, `n_dropped_missing_target`, `test_size`, `random_state`, `stratified`, `note` |
 | `DataSplit` (dataclass) | `X_train`, `X_test`, `y_train`, `y_test`, `summary` |
-| `FitResult` | `estimator`, `task_type`, `best_params`, `n_combinations`, `cv_strategy`, `cv_folds`, `primary_metric`, `cv_scores` (name to `CVScore`: mean, std, folds), `fit_seconds` |
+| `FitResult` | `estimator`, `task_type`, `best_params`, `n_combinations`, `cv_strategy`, `cv_folds`, `primary_metric`, `cv_scores` (name to `CVScore`: mean, std, folds), `target_transform`, `fit_seconds` |
 | `FittedModel` (dataclass) | `pipeline` (refit `Pipeline`), `result` |
 | `EvaluationReport` | `estimator`, `task_type`, `n_test`, `metrics` (list of `Metric`: name, value, unavailable_reason), `cv_scores` |
 
@@ -132,8 +132,16 @@ candidate from the plan.
 The output lists the feature roles and excluded columns from the profile.
 
 ### `build_preprocessor`
-- Numeric: `SimpleImputer` (median, mean, or constant 0), then `StandardScaler` when
-  `apply_scaling` is set.
+- Numeric: `SimpleImputer` (median, mean, or constant 0), then, when `apply_scaling`
+  is set, `StandardScaler` (`scaling_method="standard"`, the default) or
+  `QuantileScaler` (`"quantile"`). `QuantileScaler` is a `QuantileTransformer` with
+  `output_distribution="normal"` and `random_state=42` that silences sklearn's
+  warning about lowering `n_quantiles` below 1000 on small data (sklearn lowers it
+  either way). Quantile scaling tames heavy tails and outliers, but it is fit per CV
+  fold like every other step, and on clean, near-normal data it can do worse than
+  standard scaling.
+- `target_transform` isn't used here; the ColumnTransformer only sees X. Pass it to
+  `search_and_fit`.
 - Categorical: cast to object dtype (profiling treats bool columns as categorical,
   and `SimpleImputer` rejects bool), then `SimpleImputer` (most frequent, or constant
   `__missing__`), then `OneHotEncoder(handle_unknown=...)` or `OrdinalEncoder`.
@@ -160,6 +168,15 @@ The output lists the feature roles and excluded columns from the profile.
    winner, which is refit on all of `X_train`.
 5. Reports the best parameters and every metric's mean, std and per-fold values for
    the winner. Error metrics are flipped to positive and renamed (`mae`, `rmse`).
+
+With `target_transform="log1p"` (regression only), the estimator is wrapped in
+`TransformedTargetRegressor(func=np.log1p, inverse_func=np.expm1)`. It learns
+`log1p(y)` and predicts back with `expm1`, so CV scores, test metrics and
+predictions stay on the target's original scale and compare directly with an
+untransformed run. Grid keys and `best_params` keep their plain names (`alpha`, not
+`regressor__alpha`). It raises when the task is classification or any training
+target is -1 or lower. `profile_dataset` already recommends it when the target's
+skew is above 1; the plan decides whether to use it.
 
 Default scoring: MAE, RMSE, R² for regression (MAE picks the winner); balanced
 accuracy, accuracy, macro F1 for classification (balanced accuracy picks).
@@ -194,6 +211,7 @@ All raise `ValueError` with a message the user can act on (FR-003, FR-005).
 | `test_size` outside (0, 1), framing columns missing, fewer than 4 rows with a target, forced stratification impossible | `split_data` |
 | Estimator not on the allow-list or wrong for the task | `make_estimator`, `search_and_fit` |
 | Unknown grid parameter, grid over budget, `cv_folds` < 2 | `search_and_fit` |
+| `target_transform="log1p"` on classification, or a training target <= -1 | `search_and_fit` |
 | Model and split disagree on task type | `evaluate` |
 
 Values that fail to parse in `coerce_numeric_columns` do not raise. They become
@@ -235,13 +253,17 @@ from the split, so one `--seed` controls the whole run.
 - `tests/unit/test_framing.py`: every framing rule in the table above, overrides,
   and every refusal.
 - `tests/unit/test_preprocessing.py`: default and configured steps, unknown
-  categories, a bool feature through profile to `search_and_fit` (one-hot and
+  categories, quantile scaling (normal output, outlier tamed, no warning, ignored
+  without scaling, fits and pickles), a bool feature through profile to `search_and_fit` (one-hot and
   ordinal) with a pickle round trip, split sizes and dropped targets, seeding,
   stratification and its fallback, invalid input.
 - `tests/unit/test_modeling.py`: baselines, the allow-list, best params and fold
   scores, model beats baseline, reproducibility, budget and parameter checks, and a
   leakage check (NFR-002): the fitted imputer's median equals the training median,
-  not the full-data median, and the caller's preprocessor is never fitted.
+  not the full-data median, and the caller's preprocessor is never fitted. Log
+  target: better CV R² on a skewed target, predictions on the original scale, plain
+  `best_params` names, works for the baseline and with `model__` keys, refused for
+  classification and targets <= -1.
 - `tests/unit/test_metrics.py`: regression and binary metrics, an undefined macro
   precision reported as unavailable (not 0, not dropped), ROC-AUC with one test
   class, task mismatch.
@@ -260,8 +282,10 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 - No EDA artifact is written to disk; the graph and memory layer persist the profile.
 - The fitted pipeline is returned in memory, not saved to disk (FR-013 persistence is
   open; it belongs with the artifact bundle, Areas D and E).
-- No target transform yet. On the car dataset a log target is the biggest win
-  (spike 0001), but it is under Could in `scope.md`.
+- Only `log1p` is offered as a target transform. Box-Cox / Yeo-Johnson targets aren't.
+- On `tests/fixtures/cars_small.csv` (target skew 0.03) a log target makes Ridge
+  worse (test R² 0.91 to 0.85), as expected for an unskewed target; its benefit is
+  on skewed targets like the full car dataset in spike 0001.
 - Group-aware and time-aware CV are not supported (`GroupKFold` in Area A's plan
   schema has no implementation here).
 - LightGBM is in Area A's estimator list and the live planner prompt, but not on
@@ -284,3 +308,7 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   matching Area A; added `DatasetProfile.n_classes`
 - 2026-11-17: categorical pipeline casts to object before imputing, so bool feature
   columns no longer crash `SimpleImputer` (PR #27 review)
+
+- 2026-11-17: `PreprocessingConfig.scaling_method` (`quantile` uses `QuantileScaler`)
+  and `target_transform`; `search_and_fit(target_transform="log1p")` fits on
+  `log1p(y)` with metrics on the original scale (#54)

@@ -10,6 +10,9 @@ Pipeline on training rows (see `modeling.search_and_fit`), never on the full dat
 
 from __future__ import annotations
 
+import warnings
+from typing import Any
+
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
@@ -19,6 +22,7 @@ from sklearn.preprocessing import (
     FunctionTransformer,
     OneHotEncoder,
     OrdinalEncoder,
+    QuantileTransformer,
     StandardScaler,
 )
 
@@ -33,11 +37,43 @@ DEFAULT_TEST_SIZE = 0.2
 MISSING_CATEGORY = "__missing__"
 
 
+# sklearn ships no type hints, so mypy sees the base class as Any.
+class QuantileScaler(QuantileTransformer):  # type: ignore[misc]
+    """`QuantileTransformer` that maps to a normal distribution, minus one warning.
+
+    sklearn already lowers `n_quantiles` to the number of training rows when there
+    are fewer than 1000, but it warns every time, which is every CV fold on most
+    Kaggle-sized data. This only silences that warning. A module-level class, so
+    fitted pipelines can still be pickled.
+    """
+
+    def fit(self: QuantileScaler, X: Any, y: Any = None) -> QuantileScaler:
+        """Fit on training rows, like `QuantileTransformer.fit`.
+
+        Args:
+            X: Numeric training features.
+            y: Ignored.
+
+        Returns:
+            The fitted transformer.
+        """
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="n_quantiles .* is greater than")
+            super().fit(X, y)
+        return self
+
+
 def _numeric_steps(config: PreprocessingConfig) -> Pipeline:
     impute = SimpleImputer(strategy=config.numeric_imputation, fill_value=0)
     steps: list[tuple[str, object]] = [("impute", impute)]
     if config.apply_scaling:
-        steps.append(("scale", StandardScaler()))
+        scaler: StandardScaler | QuantileScaler
+        if config.scaling_method == "quantile":
+            # subsample only kicks in above 10k rows; seeded so that stays reproducible.
+            scaler = QuantileScaler(output_distribution="normal", random_state=DEFAULT_SEED)
+        else:
+            scaler = StandardScaler()
+        steps.append(("scale", scaler))
     return Pipeline(steps)
 
 
@@ -78,7 +114,10 @@ def build_preprocessor(
 ) -> ColumnTransformer:
     """Build the FR-010 preprocessing for the given feature roles.
 
-    Numeric columns are imputed and, when `config.apply_scaling` is set, standardized.
+    Numeric columns are imputed and, when `config.apply_scaling` is set, scaled with
+    `StandardScaler` or (with `scaling_method="quantile"`) mapped to a normal
+    distribution by quantiles. `config.target_transform` isn't used here; it goes to
+    `search_and_fit`.
     Categorical columns are cast to object (so bool columns work), imputed and
     encoded. Columns not listed are dropped.
 
