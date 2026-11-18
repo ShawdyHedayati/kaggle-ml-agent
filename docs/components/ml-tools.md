@@ -245,6 +245,19 @@ from the split, so one `--seed` controls the whole run.
 - `tests/unit/test_metrics.py`: regression and binary metrics, an undefined macro
   precision reported as unavailable (not 0, not dropped), ROC-AUC with one test
   class, task mismatch.
+- `tests/unit/test_leakage_and_reproducibility.py` (NFR-001, NFR-002):
+  - Leakage: train and test rows are disjoint and aligned; the scaler's mean and
+    std, the categorical imputer's mode and the one-hot categories all come from
+    training rows only (a category seen only in test rows never becomes a column);
+    a row-recording spy shows every CV fold fits preprocessing on that fold's
+    training rows only, each training row is held out exactly once, the refit uses
+    all of `X_train`, and no fit ever sees a test row.
+  - Reproducibility: the same data and seed give the same split rows, `FitResult`
+    (except `fit_seconds`), test metrics and predictions, for Ridge, RandomForest
+    and LogisticRegression, regression and stratified classification; a different
+    seed changes the split and the CV folds; shuffling the input rows changes the
+    split, so reproducing a run needs the same file in the same order (the
+    manifest's SHA-256 covers that).
 - `tests/integration/test_ml_tools_pipeline.py` (`integration`): load to evaluate
   on the fixture with a baseline and two candidates, two runs give identical
   reports, all Sprint 1 tools are registered.
@@ -284,3 +297,5 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   matching Area A; added `DatasetProfile.n_classes`
 - 2026-11-17: categorical pipeline casts to object before imputing, so bool feature
   columns no longer crash `SimpleImputer` (PR #27 review)
+- 2026-11-17: leakage and reproducibility tests for every fitted preprocessing step
+  and each CV fold (#56)
