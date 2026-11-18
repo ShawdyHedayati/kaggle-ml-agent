@@ -46,7 +46,7 @@ src/kaggle_ml_agent/
     supervisors.py        4 supervisor gates                 (A: Bellarose)
     llm_models.py         plan / critique schemas            (A: Bellarose)
     prompts/              versioned prompt files             (A: Bellarose)
-    workflow_harness.py   CLI to graph glue, artifacts       (E: Shawdy)
+    workflow_harness.py   pipeline stages, runner, artifacts (E: Shawdy)
   ml_tools/
     eda.py                load, coerce, profile (EDA)        (C: Kyle)
     framing.py            regression vs classification       (C: Kyle)
@@ -60,6 +60,7 @@ src/kaggle_ml_agent/
     jsonl_memory.py       JSONL RunStore implementation      (D: Spencer)
     node_registry.py      node serialization for snapshots   (D: Spencer)
     compaction.py         context compaction                 (D: Spencer)
+scripts/                  commit-message check, multi-dataset demo
 tests/                    unit/, integration/, fixtures/
 docs/                     plan, scope, process, architecture, ADRs, spikes, component docs
 experiments/              scratch space for spikes (never imported by src/)
