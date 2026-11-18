@@ -118,7 +118,7 @@ Goal: live planner and 4 supervisors with bounded revision loop.
 ### Sprint 4: Hardening (Nov 16 to Nov 29, Thanksgiving week is light)
 - [ ] ELI5 summary, artifact bundle with digests, failure classification (FR-021, FR-023)
 - [ ] Leakage test, reproducibility test (two identical runs), no-secrets-in-logs test (NFR-006, #24)
-- [ ] HPC run if access is granted
+- [x] HPC run if access is granted (offline demo on `cpu001`, see `docs/hpc.md`)
 
 ### Sprint 5: Delivery (Nov 30 to Dec 11)
 - [ ] Docs freeze: every component doc reflects real behavior, worked example in README
