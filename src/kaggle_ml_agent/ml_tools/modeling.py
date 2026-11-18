@@ -125,7 +125,16 @@ def _cv_scores(search: GridSearchCV, scoring: list[str], folds: int) -> dict[str
 
 
 def _train_scores(search: GridSearchCV, scoring: list[str]) -> dict[str, float]:
+    """Mean score on the CV *training* folds for the winning parameters.
+
+    With `return_train_score=True`, GridSearchCV also scores each fold's model on
+    the rows it was fit on (`mean_train_<scorer>`). Comparing that with the
+    held-out `mean_test_<scorer>` is the standard over/underfitting signal. Same
+    sign flip and short names as `_cv_scores`, so `diagnose` can compare them
+    directly. These are not the final test-set scores; those come from `evaluate`.
+    """
     results: dict[str, Any] = search.cv_results_
+    # Row of cv_results_ for the parameter combination the refit picked.
     best = search.best_index_
     return {
         _score_name(s): (-1.0 if s.startswith("neg_") else 1.0)
