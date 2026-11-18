@@ -1,7 +1,7 @@
 """Typed results returned by the ML tools.
 
 Owner: Area C (Kyle).
-Requirements: FR-003, FR-004, FR-005, FR-010 to FR-014.
+Requirements: FR-003, FR-004, FR-005, FR-010 to FR-015.
 
 These stay local to `ml_tools/` until they stop changing, then get proposed for
 promotion into `agents/models.py` (see docs/adr/0003-ml-tool-result-models.md).
@@ -174,6 +174,9 @@ class FitResult(BaseModel):
     cv_folds: int
     primary_metric: str
     cv_scores: dict[str, CVScore]
+    # Mean score on the CV training folds for the best parameters, same names and
+    # signs as `cv_scores`. Compared with the CV score to spot over/underfitting.
+    train_scores: dict[str, float] = Field(default_factory=dict)
     fit_seconds: float
 
 
@@ -201,6 +204,9 @@ class EvaluationReport(BaseModel):
     n_test: int
     metrics: list[Metric]
     cv_scores: dict[str, CVScore]
+    # Copied from the `FitResult`, so `diagnose` needs only evaluation reports.
+    primary_metric: str | None = None
+    train_scores: dict[str, float] = Field(default_factory=dict)
 
     def value(self: EvaluationReport, name: str) -> float | None:
         """Return a metric's value by name, or None if it is missing or unavailable.
@@ -212,3 +218,68 @@ class EvaluationReport(BaseModel):
             The value, or None.
         """
         return next((m.value for m in self.metrics if m.name == name), None)
+
+
+ImportanceMethod = Literal["impurity", "coefficient"]
+
+
+class FeatureImportance(BaseModel):
+    """One feature's share of the model's total importance (0 to 1)."""
+
+    feature: str
+    importance: float
+
+
+class FeatureImportanceReport(BaseModel):
+    """FR-4.2 importances for a fitted pipeline, by input column and by encoded feature.
+
+    `columns` adds up one-hot outputs so each input column appears once.
+    `encoded_features` keeps the names the preprocessor produced (`numeric__x`,
+    `categorical__color_red`). Both are sorted most important first and each sums
+    to 1, unless every importance is 0.
+    """
+
+    estimator: str
+    method: ImportanceMethod | None
+    columns: list[FeatureImportance] = Field(default_factory=list)
+    encoded_features: list[FeatureImportance] = Field(default_factory=list)
+    note: str | None = None
+    unavailable_reason: str | None = None
+
+
+class ModelDiagnostics(BaseModel):
+    """FR-015 indicators for one evaluated model, all on `DiagnosticsReport.metric`.
+
+    Scores follow the metric's own direction (errors positive, lower is better).
+    Flags are None when the scores they need are missing.
+    """
+
+    estimator: str
+    test_score: float | None
+    cv_mean: float | None = None
+    cv_std: float | None = None
+    cv_folds: list[float] = Field(default_factory=list)
+    train_score: float | None = None
+    # Test-score gain over the baseline; positive means better, whatever the direction.
+    improvement_over_baseline: float | None = None
+    beats_baseline: bool | None = None
+    unstable_folds: bool | None = None
+    overfitting: bool | None = None
+    underfitting: bool | None = None
+    test_matches_cv: bool | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
+class DiagnosticsReport(BaseModel):
+    """FR-015 comparison of candidates against the baseline, with a trust verdict."""
+
+    metric: str
+    higher_is_better: bool
+    baseline: ModelDiagnostics
+    # Ranked best first on `metric`; models with no test score come last.
+    candidates: list[ModelDiagnostics]
+    best: str | None
+    # Other test metrics where a different candidate beats `best` (FR-015).
+    trade_offs: list[str] = Field(default_factory=list)
+    trustworthy: bool
+    reasons: list[str] = Field(default_factory=list)

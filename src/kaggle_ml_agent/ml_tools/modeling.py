@@ -124,6 +124,16 @@ def _cv_scores(search: GridSearchCV, scoring: list[str], folds: int) -> dict[str
     return scores
 
 
+def _train_scores(search: GridSearchCV, scoring: list[str]) -> dict[str, float]:
+    results: dict[str, Any] = search.cv_results_
+    best = search.best_index_
+    return {
+        _score_name(s): (-1.0 if s.startswith("neg_") else 1.0)
+        * float(results[f"mean_train_{s}"][best])
+        for s in scoring
+    }
+
+
 @register_tool("search_and_fit")
 def search_and_fit(
     split: DataSplit,
@@ -152,8 +162,8 @@ def search_and_fit(
         max_combinations: Search budget (NFR-009).
 
     Returns:
-        The refit pipeline and a `FitResult` with the best parameters and per-fold
-        scores for every metric.
+        The refit pipeline and a `FitResult` with the best parameters, per-fold
+        CV scores and mean train-fold scores for every metric.
 
     Raises:
         ValueError: If the estimator is not allowed, a parameter is unknown, the grid
@@ -176,8 +186,15 @@ def search_and_fit(
     splitter = StratifiedKFold if stratified else KFold
     cv = splitter(n_splits=cv_folds, shuffle=True, random_state=seed)
     pipeline = Pipeline([("prep", clone(preprocessor)), ("model", model)])
+    # Train-fold scores feed the over/underfitting check in `diagnose` (FR-015).
     search = GridSearchCV(
-        pipeline, grid, scoring=scorers, refit=scorers[0], cv=cv, error_score="raise"
+        pipeline,
+        grid,
+        scoring=scorers,
+        refit=scorers[0],
+        cv=cv,
+        error_score="raise",
+        return_train_score=True,
     )
 
     started = time.perf_counter()
@@ -194,6 +211,7 @@ def search_and_fit(
         cv_folds=cv_folds,
         primary_metric=_score_name(scorers[0]),
         cv_scores=_cv_scores(search, scorers, cv_folds),
+        train_scores=_train_scores(search, scorers),
         fit_seconds=round(elapsed, 3),
     )
     return FittedModel(pipeline=search.best_estimator_, result=result)

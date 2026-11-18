@@ -4,6 +4,7 @@ import pytest
 
 from kaggle_ml_agent.agents.models import TaskType
 from kaggle_ml_agent.ml_tools import registry
+from kaggle_ml_agent.ml_tools.diagnostics import diagnose
 from kaggle_ml_agent.ml_tools.eda import load_csv, profile_dataset
 from kaggle_ml_agent.ml_tools.framing import infer_task
 from kaggle_ml_agent.ml_tools.metrics import evaluate
@@ -61,5 +62,22 @@ def test_every_sprint1_tool_is_registered():
         "build_baseline",
         "search_and_fit",
         "evaluate",
+        "feature_importances",
+        "diagnose",
     }
     assert expected <= set(registry.list_tools())
+
+
+@pytest.mark.integration
+def test_fixture_diagnostics_compare_candidates(cars_csv):
+    _, _, reports = _run(cars_csv)
+    baseline = reports.pop("DummyRegressor")
+
+    result = diagnose(baseline, list(reports.values()))
+
+    assert result.metric == "r2"
+    assert result.best in {"Ridge", "RandomForest"}
+    assert all(d.beats_baseline for d in result.candidates)
+    # The fixture is tiny, so the verdict must say the test set is too small to trust.
+    assert not result.trustworthy
+    assert any("test rows" in r for r in result.reasons)
