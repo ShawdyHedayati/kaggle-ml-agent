@@ -1,8 +1,9 @@
 # Scikit-Learn ML Tools
 
 - Owner: Area C (Kyle)
-- Status: In progress (Sprint 1 tools implemented; min(precision, recall) metric,
-  feature importances and diagnostics are Sprint 2)
+- Status: In progress (Sprint 1 tools, log-transform target and quantile scaling
+  implemented; min(precision, recall) metric, feature importances and diagnostics
+  are Sprint 2)
 - Requirements: FR-003, FR-004, FR-005, FR-007, FR-009 to FR-015, NFR-002, NFR-004
 
 ## Purpose
