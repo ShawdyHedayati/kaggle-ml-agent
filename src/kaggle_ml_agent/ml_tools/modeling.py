@@ -113,16 +113,36 @@ def _prefixed_grid(
 def _with_target_transform(
     model: BaseEstimator, transform: TargetTransform, split: DataSplit
 ) -> BaseEstimator:
-    """Wrap a regressor so it learns log1p(y) and predicts back on y's scale."""
+    """Wrap a regressor so it learns log1p(y) and predicts back on y's scale.
+
+    Why: prices and other right-skewed targets have a long tail of huge values.
+    Fitting on log1p(y) turns multiplicative effects ("10% more horsepower, 10%
+    higher price") into additive ones a linear model can learn, and stops a few
+    expensive rows from dominating the squared-error loss.
+
+    How: `TransformedTargetRegressor` applies `func` to y before `fit` and
+    `inverse_func` to the output of `predict`. Everything outside the wrapper
+    (GridSearchCV scorers, `evaluate`) only ever sees predictions in y's own units,
+    so errors stay in dollars rather than log-dollars.
+
+    Leakage: log1p is a fixed formula with nothing learned from the data, so it
+    can't leak test information, and it still only runs inside each CV fold.
+    """
     if transform == "none":
         return model
+    # A log transform of class labels makes no sense.
     if split.summary.task_type is not TaskType.REGRESSION:
         raise ValueError(f"target_transform={transform!r} only applies to regression.")
+    # log1p(y) = log(1 + y) is only defined for y > -1. Checked on the training
+    # rows, the only target values the model is fit on. Failing here gives a clear
+    # message instead of NaNs halfway through the search.
     low = float(split.y_train.min())
     if low <= -1:
         raise ValueError(
             f"target_transform='log1p' needs every target above -1; the training minimum is {low}."
         )
+    # log1p / expm1 rather than log / exp: they're accurate near 0 and accept a
+    # target of exactly 0 (log(0) is -inf).
     # check_inverse=False: expm1(log1p(y)) == y up to float error, no need to sample it.
     return TransformedTargetRegressor(
         regressor=model, func=np.log1p, inverse_func=np.expm1, check_inverse=False
@@ -194,8 +214,15 @@ def search_and_fit(
         raise ValueError(f"cv_folds must be at least 2, got {cv_folds}")
     base_model = make_estimator(estimator, task, seed)
     model = _with_target_transform(base_model, target_transform, split)
-    # The wrapper nests the regressor's parameters one level down.
+    # GridSearchCV addresses parameters by path through the pipeline. Plain:
+    #   Pipeline -> "model" (Ridge)                        -> "model__alpha"
+    # With the log wrapper:
+    #   Pipeline -> "model" (TransformedTargetRegressor)
+    #            -> "regressor" (Ridge)                    -> "model__regressor__alpha"
+    # Callers (and the plan) always write plain names like "alpha"; we add the
+    # right prefix here and strip it again from best_params below.
     prefix = "model__" if model is base_model else "model__regressor__"
+    # Validate keys against the bare estimator, which is where they really live.
     grid = _prefixed_grid(base_model, param_grid or {}, prefix)
     n_combinations = len(ParameterGrid(grid))
     if n_combinations > max_combinations:
@@ -216,6 +243,7 @@ def search_and_fit(
     search.fit(split.X_train, split.y_train)
     elapsed = time.perf_counter() - started
 
+    # Back to plain names, so best_params looks the same with or without the wrapper.
     best_params = {k.removeprefix(prefix): v for k, v in search.best_params_.items()}
     result = FitResult(
         estimator=estimator,

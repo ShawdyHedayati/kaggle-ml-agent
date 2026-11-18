@@ -57,6 +57,8 @@ class QuantileScaler(QuantileTransformer):  # type: ignore[misc]
         Returns:
             The fitted transformer.
         """
+        # catch_warnings restores the global warning filters on exit, so this only
+        # affects this one fit call, and only this one message.
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="n_quantiles .* is greater than")
             super().fit(X, y)
@@ -64,15 +66,24 @@ class QuantileScaler(QuantileTransformer):  # type: ignore[misc]
 
 
 def _numeric_steps(config: PreprocessingConfig) -> Pipeline:
+    # Impute before scaling: neither scaler accepts NaN. The imputer's median/mean
+    # is learned from the training rows of each CV fold only (NFR-002).
     impute = SimpleImputer(strategy=config.numeric_imputation, fill_value=0)
     steps: list[tuple[str, object]] = [("impute", impute)]
     if config.apply_scaling:
         scaler: StandardScaler | QuantileScaler
         if config.scaling_method == "quantile":
+            # Each value is replaced by its rank among the training rows, then mapped
+            # onto a standard normal curve. A 1e6 outlier just becomes "the largest
+            # value" (about +5), so it can't stretch the scale for everyone else the
+            # way it does with StandardScaler's mean and std.
             # subsample only kicks in above 10k rows; seeded so that stays reproducible.
             scaler = QuantileScaler(output_distribution="normal", random_state=DEFAULT_SEED)
         else:
+            # (x - mean) / std, both learned from the training rows.
             scaler = StandardScaler()
+        # Named "scale" either way. Code that inspects the fitted pipeline looks for
+        # this step name (the scaled/unscaled note in feature_importances, PR #58).
         steps.append(("scale", scaler))
     return Pipeline(steps)
 
