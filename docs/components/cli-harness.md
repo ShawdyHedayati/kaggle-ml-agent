@@ -13,11 +13,17 @@ flags plus user overrides, works out where the run lives in the run store, and h
 to the harness. The harness opens the run in the run store, records the input file,
 runs the pipeline, and writes the artifact bundle.
 
-For now the harness runs the pipeline with a **linear runner**: the same stages as the
-graph (`NODE_ORDER`), called in order. It is a stopgap so the deterministic pipeline
-runs end to end while the graph's nodes are still stubs. Each stage is its own function
-in `workflow_harness.py`, so a graph node can call the same code, and switching the
-harness to `run_workflow` doesn't change the CLI, the events, or the artifacts.
+Each stage in the graph's `NODE_ORDER` is a public function in `workflow_harness.py`
+with the same name (`ingest`, `profile`, ..., `persist`). Each takes a `RunContext`,
+reads what earlier stages left there, and writes its results back; the gate stages
+return a `Decision`. The harness runs them two ways (`--runner`):
+
+- **`linear`** (default): `STAGES` in order. Any gate that doesn't accept ends the run.
+- **`graph`**: the pydantic-graph workflow, with the `RunContext` in `GraphDeps.run`.
+  Each node is meant to call its stage and route on the `Decision` (#46). Until then
+  the nodes are stubs, so a graph run walks the stages without doing the work.
+
+The CLI, the events and the artifacts are the same either way.
 
 It does not:
 - read or write `scratchpad.json` itself: the run store owns the file and its format
@@ -33,7 +39,10 @@ It does not:
 | `parse_state_file` | `(value: str) -> Path` | argparse `type` for `--state-file`. Rejects paths not shaped `<root>/<run_id>/scratchpad.json`. |
 | `run_location` | `(state_file: Path \| None) -> RunLocation` | Maps the flag to store root + run id. |
 | `RunLocation` | `NamedTuple(root: Path, run_id: str \| None)` | `run_id=None` means a new run. `.snapshot_path` gives the file path, or `None`. |
-| `workflow_harness.run` | `(config: RunConfig, root: Path, run_id: str \| None = None) -> RunResult` | One run, end to end. Raises `StageError` only if the run can't be created. |
+| `workflow_harness.run` | `(config, root, run_id=None, downloader=kaggle_download, runner="linear") -> RunResult` | One run, end to end. Raises `StageError` only if the run can't be created. |
+| `RunContext` | dataclass: `store`, `state`, `run_dir`, `cache`, `downloader`, `summary`, plus each stage's results (`df`, `profile`, `framing`, `plan`, `split`, `fitted`, `reports`, ...) | One run's working data. `enter(stage)`, `emit(kind, payload)`, `review(review)`. Holds things a JSON snapshot can't (DataFrames, fitted models). |
+| Stage functions | `ingest`, `profile`, `frame_task`, `plan`, `prepare_and_search`, `evaluate`: `(ctx: RunContext) -> None`. `review_plan`, `review_result`, `persist`: `(ctx) -> Decision` | Names match `NODE_ORDER`. A stage never calls `enter`; the runner (or graph node) does. A stage run before its inputs exist raises `RuntimeError`. |
+| `STAGES` | `tuple[tuple[str, Stage], ...]` | `NODE_ORDER` paired with each stage function. |
 | `RunResult` | dataclass: `run_id`, `run_dir`, `status`, `summary`, `.exit_code` | `status` is `completed`, `rejected`, `needs_input` or `failed`. |
 | `build_manifest` | `(path: Path, source: str) -> dict` | FR-002: file name, size, SHA-256. |
 | `render_report` | `(summary: dict) -> str` | `report.md` text. |
@@ -74,7 +83,7 @@ under the same id rather than be recreated.
 The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 `JsonlRunStore`. The CLI never writes a bare `WorkflowState` anywhere.
 
-### Linear runner
+### Stages
 1. `ingest`: resolve `--dataset` to a local CSV (see below), load it trying UTF-8, then
    Windows-1252, then Latin-1, and write `manifest.json` (SHA-256, encoding, and the
    Kaggle ref when there is one). A non-UTF-8 file also gets a `warning` event.
@@ -160,6 +169,7 @@ a ref is used, because importing it fails without a token.
 | `--target` | none | FR-022 override |
 | `--task` | none | `regression` or `classification` |
 | `--seed` | `42` | NFR-004 |
+| `--runner` | `linear` | `linear` or `graph` (see Purpose) |
 
 ## Tests
 `tests/unit/test_cli.py` proves:
@@ -192,8 +202,8 @@ ref end to end with the fake downloader.
 scikit-learn datasets offline and prints one line each.
 
 ## Known limitations
-- Linear runner, not the graph. Switching to `run_workflow` waits on the graph's nodes
-  calling the real tools (Area B).
+- `--runner graph` walks stub nodes until #46 wires them to the stages. The parity test
+  in `test_workflow_harness.py` (`xfail` until then) says when it's done.
 - No resume: an existing run is refused rather than resumed.
 - Kaggle competitions (`kaggle.com/competitions/...`) aren't supported, only datasets.
 - The cache doesn't notice a newer version of a Kaggle dataset; delete
@@ -218,3 +228,5 @@ scikit-learn datasets offline and prints one line each.
 - 2026-11-17: `--dataset` takes Kaggle refs and URLs, downloaded once and cached; CSVs
   that aren't UTF-8 (Windows-1252, Latin-1) are read and the encoding is recorded; the
   report lists numbers read from text
+- 2026-11-17: stages are public functions on a `RunContext`; `--runner linear|graph`;
+  `GraphDeps.run` carries the context to the graph (#46 prep)

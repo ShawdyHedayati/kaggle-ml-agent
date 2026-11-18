@@ -84,3 +84,9 @@ def test_bad_state_file_is_a_usage_error(value, capsys):
         build_parser().parse_args(["--dataset", "d.csv", "--state-file", value])
     assert exc.value.code == 2
     assert "--state-file" in capsys.readouterr().err
+
+
+def test_runner_defaults_to_linear_and_accepts_graph():
+    assert build_parser().parse_args(["--dataset", "d.csv"]).runner == "linear"
+    args = build_parser().parse_args(["--dataset", "d.csv", "--runner", "graph"])
+    assert args.runner == "graph"

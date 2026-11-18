@@ -20,12 +20,16 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from pydantic_graph import BaseNode, End, EndMarker, Graph, GraphBuilder, GraphRunContext
 
 from kaggle_ml_agent.agents.models import Decision, Event, RunOutcome, WorkflowState
 from kaggle_ml_agent.memory.repository import RunStore
+
+if TYPE_CHECKING:
+    # Annotation only: the harness imports this module to run the graph.
+    from kaggle_ml_agent.agents.workflow_harness import RunContext
 
 NODE_ORDER: tuple[str, ...] = (
     "ingest",
@@ -55,11 +59,16 @@ class GraphDeps:
         store: Where events and snapshots go (Area D's RunStore protocol).
         plan_gate: Stand-in for the plan gate until Area A's ``review_plan`` is wired in.
         result_gate: Stand-in for the outcome gate until Area A writes it.
+        run: The harness's context for this run, when the CLI starts it. Nodes call
+            the stage with their name from `workflow_harness` with it, for example
+            `workflow_harness.profile(ctx.deps.run)` (#46). None in the graph's own
+            unit tests.
     """
 
     store: RunStore
     plan_gate: Gate = _always_accept
     result_gate: Gate = _always_accept
+    run: RunContext | None = None
 
 
 Ctx = GraphRunContext[WorkflowState, GraphDeps]
@@ -72,11 +81,11 @@ class WorkflowNode(BaseNode[WorkflowState, GraphDeps, WorkflowState]):
 
     @classmethod
     @cache
-    def get_node_id(cls) -> str:
+    def get_node_id(cls: type[WorkflowNode]) -> str:
         """Use the snake_case stage name as the graph ID, so it matches NODE_ORDER."""
         return cls.name
 
-    def enter(self, ctx: Ctx) -> None:
+    def enter(self: WorkflowNode, ctx: Ctx) -> None:
         """Record the move into this node as an Event and in the state history.
 
         ``current_stage`` is updated first, so the transition event's ``stage`` is the
@@ -121,7 +130,7 @@ class Ingest(WorkflowNode):
 
     name: ClassVar[str] = "ingest"
 
-    async def run(self, ctx: Ctx) -> Profile:
+    async def run(self: Ingest, ctx: Ctx) -> Profile:
         """Go to ``profile``."""
         self.enter(ctx)
         return Profile()
@@ -133,7 +142,7 @@ class Profile(WorkflowNode):
 
     name: ClassVar[str] = "profile"
 
-    async def run(self, ctx: Ctx) -> FrameTask:
+    async def run(self: Profile, ctx: Ctx) -> FrameTask:
         """Go to ``frame_task``."""
         self.enter(ctx)
         return FrameTask()
@@ -145,7 +154,7 @@ class FrameTask(WorkflowNode):
 
     name: ClassVar[str] = "frame_task"
 
-    async def run(self, ctx: Ctx) -> AskUser | Plan:
+    async def run(self: FrameTask, ctx: Ctx) -> AskUser | Plan:
         """Go to ``ask_user`` when no target was given, otherwise to ``plan`` (FR-6.2)."""
         self.enter(ctx)
         if ctx.state.config.target is None:
@@ -168,7 +177,7 @@ class AskUser(WorkflowNode):
     name: ClassVar[str] = "ask_user"
     question: str = ""
 
-    async def run(self, ctx: Ctx) -> FrameTask:
+    async def run(self: AskUser, ctx: Ctx) -> FrameTask:
         """Go back to ``frame_task`` to re-check the answer."""
         self.enter(ctx)
         return FrameTask()
@@ -180,7 +189,7 @@ class Plan(WorkflowNode):
 
     name: ClassVar[str] = "plan"
 
-    async def run(self, ctx: Ctx) -> ReviewPlan:
+    async def run(self: Plan, ctx: Ctx) -> ReviewPlan:
         """Go to ``review_plan``."""
         self.enter(ctx)
         return ReviewPlan()
@@ -192,7 +201,7 @@ class ReviewPlan(WorkflowNode):
 
     name: ClassVar[str] = "review_plan"
 
-    async def run(self, ctx: Ctx) -> PrepareAndSearch | Plan | End[WorkflowState]:
+    async def run(self: ReviewPlan, ctx: Ctx) -> PrepareAndSearch | Plan | End[WorkflowState]:
         """Accept goes to ``prepare_and_search``; revise replans (bounded); reject ends."""
         self.enter(ctx)
         decision = ctx.deps.plan_gate(ctx.state)
@@ -208,7 +217,7 @@ class PrepareAndSearch(WorkflowNode):
 
     name: ClassVar[str] = "prepare_and_search"
 
-    async def run(self, ctx: Ctx) -> Evaluate:
+    async def run(self: PrepareAndSearch, ctx: Ctx) -> Evaluate:
         """Go to ``evaluate``."""
         self.enter(ctx)
         return Evaluate()
@@ -220,7 +229,7 @@ class Evaluate(WorkflowNode):
 
     name: ClassVar[str] = "evaluate"
 
-    async def run(self, ctx: Ctx) -> ReviewResult:
+    async def run(self: Evaluate, ctx: Ctx) -> ReviewResult:
         """Go to ``review_result``."""
         self.enter(ctx)
         return ReviewResult()
@@ -232,7 +241,7 @@ class ReviewResult(WorkflowNode):
 
     name: ClassVar[str] = "review_result"
 
-    async def run(self, ctx: Ctx) -> Persist | Plan | End[WorkflowState]:
+    async def run(self: ReviewResult, ctx: Ctx) -> Persist | Plan | End[WorkflowState]:
         """Accept goes to ``persist``; revise replans (bounded); reject ends."""
         self.enter(ctx)
         decision = ctx.deps.result_gate(ctx.state)
@@ -248,7 +257,7 @@ class Persist(WorkflowNode):
 
     name: ClassVar[str] = "persist"
 
-    async def run(self, ctx: Ctx) -> End[WorkflowState]:
+    async def run(self: Persist, ctx: Ctx) -> End[WorkflowState]:
         """End the run as completed."""
         self.enter(ctx)
         return _finish(ctx.state, RunOutcome.COMPLETED)

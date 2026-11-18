@@ -9,7 +9,8 @@ import pytest
 
 from kaggle_ml_agent import datasets
 from kaggle_ml_agent.agents import workflow_harness as harness
-from kaggle_ml_agent.agents.models import RunConfig, RunOutcome, TaskType
+from kaggle_ml_agent.agents.models import RunConfig, RunOutcome, TaskType, WorkflowState
+from kaggle_ml_agent.agents.workflow_graph import NODE_ORDER
 from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
 
 STAGES = [
@@ -285,3 +286,75 @@ def test_report_lists_profiling_recommendations(tmp_path):
     report = (result.run_dir / "report.md").read_text(encoding="utf-8")
     assert "## Recommendations from profiling" in report
     assert "log1p" in report
+
+
+# ---------- stage functions and the graph runner (#46) ----------
+
+
+def test_stages_match_the_graph_nodes():
+    """Each graph node has a stage function with its name, in the same order."""
+    assert [name for name, _ in harness.STAGES] == list(NODE_ORDER)
+    for name, stage in harness.STAGES:
+        assert getattr(harness, name) is stage
+
+
+def test_stages_can_be_called_one_at_a_time(cars_csv, tmp_path):
+    """What a graph node does: call one stage with the context, then route."""
+    store = JsonlRunStore(tmp_path)
+    run_id = store.create_run("one")
+    ctx = harness.RunContext(
+        store=store,
+        state=WorkflowState(run_id=run_id, config=RunConfig(dataset=str(cars_csv), target="price")),
+        run_dir=tmp_path / run_id,
+        cache=tmp_path / "datasets",
+    )
+    with store:
+        harness.ingest(ctx)
+        harness.profile(ctx)
+        harness.frame_task(ctx)
+        harness.plan(ctx)
+        decision = harness.review_plan(ctx)
+
+    assert decision.value == "accept"
+    assert ctx.plan is not None and ctx.plan.baseline == "DummyRegressor"
+
+
+def test_a_stage_out_of_order_is_an_error(cars_csv, tmp_path):
+    store = JsonlRunStore(tmp_path)
+    run_id = store.create_run("early")
+    ctx = harness.RunContext(
+        store=store,
+        state=WorkflowState(run_id=run_id, config=RunConfig(dataset=str(cars_csv))),
+        run_dir=tmp_path / run_id,
+        cache=tmp_path / "datasets",
+    )
+    with store, pytest.raises(RuntimeError, match="out of order"):
+        harness.prepare_and_search(ctx)
+
+
+def test_graph_runner_walks_the_graph(cars_csv, tmp_path):
+    result = harness.run(
+        RunConfig(dataset=str(cars_csv), target="price"), tmp_path / "runs", "g1", runner="graph"
+    )
+
+    assert result.summary["runner"] == "graph"
+    assert result.status == "completed"
+    assert result.summary["stages"] == list(NODE_ORDER)
+    assert (result.run_dir / "report.md").exists()
+
+
+def test_graph_runner_pause_is_needs_input(cars_csv, tmp_path):
+    result = harness.run(RunConfig(dataset=str(cars_csv)), tmp_path / "runs", "g2", runner="graph")
+
+    assert result.status == "needs_input"
+
+
+@pytest.mark.xfail(strict=True, reason="#46: graph nodes don't call the stages yet")
+def test_graph_and_linear_runners_agree(cars_csv, tmp_path):
+    """#46 is done when this passes. Then remove the xfail marker."""
+    config = RunConfig(dataset=str(cars_csv), target="price")
+    linear = harness.run(config, tmp_path / "runs", "lin", runner="linear").summary
+    graph = harness.run(config, tmp_path / "runs", "gra", runner="graph").summary
+
+    for key in ("status", "stages", "results", "final_answer"):
+        assert graph.get(key) == linear.get(key), key
