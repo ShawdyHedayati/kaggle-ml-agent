@@ -85,7 +85,10 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
    the plan's seed and test size, then `search_and_fit` for the baseline and each
    candidate with the plan's folds, scoring and grid. A candidate Area C can't fit yet
    (for example LightGBM) is skipped with a warning and passed to the outcome gate as an
-   error.
+   error. A regression target with skew above `SKEW_WARNING` (1.0) and no value at or
+   below -1 is fit on `log1p(target)` (`target_transform="log1p"`); metrics stay on the
+   original scale. The choice is a `decision` event and `summary.json`'s
+   `target_transform`.
 7. `evaluate`: `evaluate` on the test set for every fitted model.
 8. `review_result`: outcome gate. Accept goes on, anything else ends `rejected`.
 9. `persist`: Area A's `offline_summary` writes the plain-language result, and the
@@ -183,3 +186,5 @@ scikit-learn datasets offline and prints one line each.
 - 2026-11-17: harness with a linear runner, input manifest, `summary.json` / `report.md`,
   exit codes and failure classes; `mise run demo` starts a new run each time;
   `mise run demo-datasets`; `persist` runs the final answer gate on Area A's offline summary
+- 2026-11-18: skewed regression targets are fit on `log1p` (uses Area C's
+  `target_transform`, PR #59)
