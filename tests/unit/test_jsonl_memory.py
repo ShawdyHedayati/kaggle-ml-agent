@@ -33,7 +33,7 @@ def test_full_run_through_run_store_protocol(store):
     run_id = run_store.create_run("r1")
     run_store.append_event(_event(run_id))
     state = WorkflowState(run_id=run_id, config=RunConfig(dataset="x.csv"))
-    pending = [{"node_id": "Plan"}]
+    pending = [{"node": "plan", "fields": {}}]
     run_store.save_snapshot(state, pending)
     assert run_store.open_run(run_id) == run_id
     assert isinstance(next(run_store.read(run_id)), StoredEvent)
@@ -177,7 +177,7 @@ def test_snapshot_roundtrip(store):
     store.create_run("r1")
     store.append_event(_event("r1"))
     state = WorkflowState(run_id="r1", config=RunConfig(dataset="cars.csv", target="price"))
-    pending = [{"node_id": "Fit", "inputs": {"__node__": "Fit", "fields": {}}}]
+    pending = [{"node": "ask_user", "fields": {"question": "Which column is the target?"}}]
     store.save_snapshot(state, pending)
     assert store.load_snapshot("r1") == state
     assert store.load_pending("r1") == pending
