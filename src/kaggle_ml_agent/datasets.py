@@ -11,23 +11,37 @@ Accepted forms:
     https://www.kaggle.com/datasets/owner/dataset       Kaggle URL, same as owner/dataset
 
 Kaggle downloads go to `<cache>/<owner>/<dataset>/` and are reused on the next run, so
-a demo doesn't download twice. The Kaggle API reads its token from
-`~/.kaggle/kaggle.json` (or the `KAGGLE_USERNAME` / `KAGGLE_KEY` environment
-variables). The token never goes into events, the manifest, or the report.
+a demo doesn't download twice. A `.complete` marker is written once a download
+finishes, so an interrupted one is downloaded again rather than reused. The Kaggle API
+finds its credentials itself (`kaggle auth login`, `~/.kaggle/access_token`,
+`KAGGLE_API_TOKEN`, `~/.kaggle/kaggle.json`, or `KAGGLE_USERNAME` / `KAGGLE_KEY`). The
+token never goes into events, the manifest, or the report.
 """
 
 from __future__ import annotations
 
 import importlib
 import re
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-# owner/dataset, optionally /file.csv. Kaggle slugs are letters, digits, - _ and .
-_REF = re.compile(r"^(?P<owner>[\w.-]+)/(?P<slug>[\w.-]+)(?:/(?P<file>[^/\\]+))?$")
+# owner/dataset, optionally /path/to/file.csv inside it. Kaggle slugs are letters,
+# digits, - _ and . (but never just "." or "..", checked separately).
+_REF = re.compile(r"^(?P<owner>[\w.-]+)/(?P<slug>[\w.-]+)(?:/(?P<file>[^\\]+))?$")
+
+# Written after a download finishes. A folder without it is a partial download.
+COMPLETE_MARKER = ".complete"
+
+_SETUP_HELP = (
+    "Kaggle isn't set up. Any of these works: run `kaggle auth login`; put a token in "
+    "~/.kaggle/access_token or KAGGLE_API_TOKEN; or put the older kaggle.json in "
+    "~/.kaggle/ (kaggle.com, Settings, API). KAGGLE_USERNAME / KAGGLE_KEY in the "
+    "environment or a .env file also work."
+)
 
 # Downloads the dataset `ref` ("owner/dataset") into a folder, unzipped.
 Downloader = Callable[[str, Path], None]
@@ -107,7 +121,7 @@ def parse_kaggle_ref(dataset: str) -> KaggleRef | None:
     text = dataset.strip()
     if text.startswith(("http://", "https://")):
         url = urlparse(text)
-        if not url.netloc.endswith("kaggle.com"):
+        if url.netloc != "kaggle.com" and not url.netloc.endswith(".kaggle.com"):
             return None
         parts = [p for p in url.path.split("/") if p]
         # /datasets/owner/dataset, sometimes followed by /data or /versions/3.
@@ -115,7 +129,7 @@ def parse_kaggle_ref(dataset: str) -> KaggleRef | None:
             return None
         return KaggleRef(owner=parts[1], slug=parts[2])
     match = _REF.match(text)
-    if match is None:
+    if match is None or {match["owner"], match["slug"]} & {".", ".."}:
         return None
     return KaggleRef(owner=match["owner"], slug=match["slug"], file=match["file"])
 
@@ -138,12 +152,12 @@ def kaggle_download(ref: str, folder: Path) -> None:
         api_module: Any = importlib.import_module("kaggle.api.kaggle_api_extended")
         api = api_module.KaggleApi()
         api.authenticate()
+    except SystemExit as exc:
+        # Kaggle 2.x calls exit(1) when there are no credentials, which would end
+        # the whole run with no report. Turn it back into a normal failure.
+        raise DatasetError("configuration", _SETUP_HELP) from exc
     except (OSError, ValueError) as exc:
-        raise DatasetError(
-            "configuration",
-            "Kaggle isn't set up. Put your API token in ~/.kaggle/kaggle.json "
-            f"(kaggle.com, Settings, API, Create New Token). Details: {exc}",
-        ) from exc
+        raise DatasetError("configuration", f"{_SETUP_HELP} Details: {exc}") from exc
     try:
         api.dataset_download_files(ref, path=str(folder), unzip=True, quiet=True)
     except Exception as exc:
@@ -151,7 +165,8 @@ def kaggle_download(ref: str, folder: Path) -> None:
         raise DatasetError(
             "input",
             f"Couldn't download Kaggle dataset {ref!r}: {exc}. Check the name on "
-            "kaggle.com and that you can open it while logged in.",
+            "kaggle.com and that you can open it while logged in. If you meant a local "
+            "file, check the path.",
         ) from exc
 
 
@@ -164,12 +179,18 @@ def _pick(ref: KaggleRef, csvs: list[Path], folder: Path) -> Path:
     if not csvs:
         raise DatasetError("input", f"Kaggle dataset {ref.ref!r} has no CSV files.")
     if ref.file is not None:
-        matches = [p for p, n in zip(csvs, names, strict=True) if ref.file in (n, p.name)]
+        matches = [(p, n) for p, n in zip(csvs, names, strict=True) if ref.file in (n, p.name)]
         if not matches:
             raise DatasetError(
                 "input", f"{ref.file!r} isn't in Kaggle dataset {ref.ref!r}. CSVs: {names}"
             )
-        return matches[0]
+        if len(matches) > 1:
+            paths = [n for _, n in matches]
+            raise ChooseFileError(
+                f"{ref.file!r} is in more than one folder of {ref.ref!r}: {paths}. "
+                f"Pick one with --dataset {ref.ref}/<folder/file.csv>."
+            )
+        return matches[0][0]
     if len(csvs) > 1:
         raise ChooseFileError(
             f"Kaggle dataset {ref.ref!r} has {len(csvs)} CSVs: {names}. "
@@ -208,13 +229,17 @@ def resolve(dataset: str, cache: Path, downloader: Downloader = kaggle_download)
     if ref is None:
         raise DatasetError(
             "input",
-            f"Dataset {dataset!r} is not a local file or a Kaggle ref (owner/dataset).",
+            f"Dataset {dataset!r} is not a local file or a Kaggle ref (owner/dataset). "
+            "If it's a local file, check the path.",
         )
     folder = cache / ref.owner / ref.slug
     downloaded = False
-    if not _csvs(folder):
-        folder.mkdir(parents=True, exist_ok=True)
+    if not (folder / COMPLETE_MARKER).exists():
+        # Missing or interrupted: start clean so a partial download is never reused.
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
         downloader(ref.ref, folder)
+        (folder / COMPLETE_MARKER).write_text("", encoding="utf-8")
         downloaded = True
     csvs = _csvs(folder)
     chosen = _pick(ref, csvs, folder)

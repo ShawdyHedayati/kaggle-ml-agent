@@ -106,14 +106,21 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 | -- | -- |
 | An existing `.csv` path | Used as is. Checked first, so a local file never goes to Kaggle. |
 | `owner/dataset` | Downloaded and unzipped to `<root>/datasets/owner/dataset/`. One CSV inside: used. Several: `needs_input`, listing them. |
-| `owner/dataset/file.csv` | Same download, then that CSV (by path inside the dataset or by file name). |
+| `owner/dataset/file.csv`, `owner/dataset/sub/file.csv` | Same download, then that CSV, by its path inside the dataset or by file name. The same name in two folders asks for the path (`needs_input`). |
 | `https://www.kaggle.com/datasets/owner/dataset` | Same as `owner/dataset`. |
 | A `.csv` path that doesn't exist | `input` failure; not sent to Kaggle. |
+| `.` or `..` as owner or dataset | Not a Kaggle ref; `input` failure. |
 
-A dataset already in `<root>/datasets/` is reused, not downloaded again. The Kaggle API
-reads the token from `~/.kaggle/kaggle.json` (or `KAGGLE_USERNAME` / `KAGGLE_KEY`). The
-token never goes into events, the manifest, or the report. Kaggle is imported only when
-a ref is used, because importing it fails without a token.
+A finished download gets a `.complete` marker and is reused, not downloaded again. A
+folder without the marker (an interrupted download) is deleted and downloaded again.
+
+Credentials: the Kaggle API finds them itself, from `kaggle auth login`,
+`~/.kaggle/access_token`, `KAGGLE_API_TOKEN`, the older `~/.kaggle/kaggle.json`, or
+`KAGGLE_USERNAME` / `KAGGLE_KEY`. The CLI loads a local `.env` first (without
+overriding variables that are already set), so those can live there too. The token
+never goes into events, the manifest, or the report. Kaggle is imported only when a ref
+is used. Kaggle 2.x exits the process when there are no credentials; the harness turns
+that into a `configuration` failure with a report, not a crash.
 
 ### Artifacts (FR-021)
 ```
@@ -218,3 +225,6 @@ scikit-learn datasets offline and prints one line each.
 - 2026-11-17: `--dataset` takes Kaggle refs and URLs, downloaded once and cached; CSVs
   that aren't UTF-8 (Windows-1252, Latin-1) are read and the encoding is recorded; the
   report lists numbers read from text
+- 2026-11-18: review on #45: missing Kaggle credentials are a `configuration` failure
+  instead of exiting; `.env` is loaded; downloads are complete-or-redone; CSVs can be
+  picked by path; `.`/`..` refs rejected
