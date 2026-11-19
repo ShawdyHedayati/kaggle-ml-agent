@@ -83,7 +83,8 @@ On disk, each run is one folder:
 1. `create_run` is the only place a run is born. It makes the folder and an empty log,
    and starts `seq` at 0.
 2. `append_event` gives the event the next `seq`, writes one line, then flushes and
-   fsyncs, so an event the caller saw succeed survives a power cut.
+   fsyncs, so an event the caller saw succeed is on disk before `append_event` returns
+   (see Known limitations for the one gap on Linux).
 3. `read` streams lines in order and skips a torn final line (see Failure modes).
 4. `save_snapshot` writes `scratchpad.json` to a temp file, fsyncs it, then swaps it in
    with `os.replace`, so there is always one complete snapshot. It records `last_seq`,
@@ -159,8 +160,9 @@ Saving and restoring what runs next (node registry):
 - A saved node is rebuilt from its fields alone. Anything a node holds outside its init
   fields is lost on resume.
 - One process per run: concurrent writers to the same run are not supported.
-- `scratchpad.json` wraps the state in `{"run_id", "last_seq", "state", "pending"}`. If
-  the CLI's `--state-file` also writes a bare `WorkflowState`, the two need aligning.
+- File contents are fsynced, but the run folder is not. On Linux, a power cut right
+  after `create_run` or the first `save_snapshot` can lose the new file's directory
+  entry, so a brand-new run's first writes are not strictly guaranteed durable.
 
 ## Changelog
 - 2026-09-29: scaffold created
@@ -171,3 +173,5 @@ Saving and restoring what runs next (node registry):
 - 2026-10-29: `_parse` rejects a `seq` that is not a non-negative integer (review on #17)
 - 2026-11-04: added `create_run`, `open_run`, `read`, `load_pending`, and `pending` to `RunStore`; moved `StoredEvent` to `memory/repository.py` (#23)
 - 2026-11-10: implemented `NodeRegistry` for saving and restoring pending graph nodes (#34)
+- 2026-11-18: dropped the `--state-file` limitation (fixed by #21) and documented the
+  directory-fsync gap; demo writes to `artifacts/store-demo/` (#61)
