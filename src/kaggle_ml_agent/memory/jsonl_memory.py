@@ -8,6 +8,7 @@ Each run is one folder, `<root>/<run_id>/`, holding:
 
 - `execution_memory.jsonl`: the audit log. One event per line, append-only.
 - `scratchpad.json`: the latest checkpoint, replaced atomically on every save.
+- `compaction.json`: the latest compaction summary, if the run was compacted.
 
 The log is everything that happened; the snapshot is where the run is now, so
 recovery does not have to replay the log from the beginning.
@@ -24,10 +25,12 @@ from types import TracebackType
 from typing import Any, TextIO
 
 from kaggle_ml_agent.agents.models import Event, WorkflowState
+from kaggle_ml_agent.memory.compaction import CompactionSummary
 from kaggle_ml_agent.memory.repository import RunStore, StoredEvent
 
 EVENTS_FILE = "execution_memory.jsonl"
 SNAPSHOT_FILE = "scratchpad.json"
+COMPACTION_FILE = "compaction.json"
 
 
 class CorruptLogError(RuntimeError):
@@ -42,7 +45,8 @@ class JsonlRunStore(RunStore):
     `Event` itself has no `seq` field, so `read` returns `StoredEvent` pairs.
 
     Inherits `RunStore` explicitly so mypy checks every signature against the protocol.
-    `next_seq` and `list_runs` are extras of this class, not part of the protocol.
+    `next_seq`, `list_runs`, `save_compaction`, and `load_compaction` are extras of this
+    class, not part of the protocol.
 
     Use it as a context manager, or call `close`, so open log handles are released.
     """
@@ -228,6 +232,35 @@ class JsonlRunStore(RunStore):
         """
         payload = self._read_snapshot(run_id)
         return [] if payload is None else list(payload["pending"])
+
+    def save_compaction(self: JsonlRunStore, summary: CompactionSummary) -> None:
+        """Write a run's compaction summary, replacing the previous one.
+
+        Written atomically, like the snapshot. The event log is not touched.
+
+        Args:
+            summary: The summary to save. Its `run_id` picks the run.
+
+        Raises:
+            FileNotFoundError: If the summary's run does not exist.
+        """
+        self._require_run(summary.run_id)
+        path = self.root / summary.run_id / COMPACTION_FILE
+        self._write_atomic(path, summary.model_dump_json(indent=2))
+
+    def load_compaction(self: JsonlRunStore, run_id: str) -> CompactionSummary | None:
+        """Return a run's latest compaction summary.
+
+        Args:
+            run_id: Id of the run.
+
+        Returns:
+            The saved summary, or None if the run was never compacted.
+        """
+        path = self.root / run_id / COMPACTION_FILE
+        if not path.exists():
+            return None
+        return CompactionSummary.model_validate_json(path.read_text(encoding="utf-8"))
 
     # ---------- lifecycle ----------
 
