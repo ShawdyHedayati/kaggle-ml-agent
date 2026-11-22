@@ -93,8 +93,12 @@ Deterministic checks, all collected before a verdict:
    metric has to be an F1 variant or ROC-AUC. On classification the first metric also has
    to be one Area C's `evaluate` reports (`COMPARABLE_METRICS`), since the outcome gate
    compares on it.
+8. Each candidate is one Area C can fit, from `supported_candidates(task)`, which reads
+   Kyle's `ESTIMATORS`. LightGBM isn't on it yet (#41). The planner prompt lists the
+   same models.
 
-No findings: `ACCEPT`. Findings with `iteration < config.max_iterations`: `REVISE`.
+No findings: `ACCEPT`. Findings with `iteration + 1 < config.max_iterations`: `REVISE`.
+`max_iterations` counts plan attempts, the same as the graph.
 Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidence line.
 
 ### Pre-execution gate (`review_pre_execution`)
@@ -213,3 +217,5 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-11-17: `profile_input_from` builds the planner input from Area C's profile and framing
 - 2026-11-17: planner prompt gets every earlier review, not just the last
 - 2026-11-17: final answer gate and the offline summary
+- 2026-11-21: plan gate and prompt only allow models Area C can fit (#41); the revision
+  budget counts plan attempts, like the graph
