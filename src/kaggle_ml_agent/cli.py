@@ -129,8 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--runner",
         choices=("linear", "graph"),
         default="linear",
-        help="linear runs the stages in order. graph runs the pydantic-graph workflow; "
-        "its nodes are still stubs until #46.",
+        help="linear runs the stages in order. graph runs the same stages through the "
+        "pydantic-graph workflow, which replans when a gate asks for a revision.",
     )
     return parser
 

@@ -349,9 +349,8 @@ def test_graph_runner_pause_is_needs_input(cars_csv, tmp_path):
     assert result.status == "needs_input"
 
 
-@pytest.mark.xfail(strict=True, reason="#46: graph nodes don't call the stages yet")
 def test_graph_and_linear_runners_agree(cars_csv, tmp_path):
-    """#46 is done when this passes. Then remove the xfail marker."""
+    """Same stages, results and outcome from both runners (#46)."""
     config = RunConfig(dataset=str(cars_csv), target="price")
     linear = harness.run(config, tmp_path / "runs", "lin", runner="linear").summary
     graph = harness.run(config, tmp_path / "runs", "gra", runner="graph").summary

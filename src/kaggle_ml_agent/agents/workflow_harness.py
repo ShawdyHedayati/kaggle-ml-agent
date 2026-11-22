@@ -10,8 +10,8 @@ Each stage in the graph's `NODE_ORDER` is a public function here that takes a
 - `runner="linear"` (the default): `STAGES` in order, with no LLM. Any gate that
   doesn't accept ends the run.
 - `runner="graph"`: the pydantic-graph workflow, with the same `RunContext` in
-  `GraphDeps.run`, so each node can call its stage and route on the gate's
-  `Decision` (#46). Until the nodes do that, the graph runner only walks the stubs.
+  `GraphDeps.run`. Each node calls its stage and routes on the gate's `Decision`;
+  a revise replans (bounded by `max_iterations`) instead of ending the run (#46).
 
 Either way the CLI, the events and the artifacts are the same.
 
@@ -596,11 +596,16 @@ def _run_linear(ctx: RunContext) -> RunOutcome:
 
 def _run_graph(ctx: RunContext) -> RunOutcome | None:
     # Imported here: the graph imports this module for the stage functions.
-    from kaggle_ml_agent.agents.workflow_graph import GraphDeps, run_workflow_sync
+    from kaggle_ml_agent.agents.workflow_graph import (
+        GraphDeps,
+        pending_question,
+        run_workflow_sync,
+    )
 
     state = run_workflow_sync(ctx.state, GraphDeps(store=ctx.store, run=ctx))
     if state.outcome is None and state.current_stage == "ask_user":
-        raise NeedsInputError("The graph paused to ask which column is the target.")
+        question = pending_question(ctx.store, state.run_id)
+        raise NeedsInputError(question or "The graph paused for an answer.")
     return state.outcome
 
 
@@ -719,8 +724,8 @@ def run(
         run_id: Run folder name, or None to let the store pick one.
         downloader: Fetches Kaggle datasets. Injected so tests stay offline.
         runner: `linear` calls `STAGES` in order. `graph` runs the pydantic-graph
-            workflow with this run's context in its deps; its nodes don't call the
-            stages yet (#46).
+            workflow with this run's context in its deps; each node calls its
+            stage (#46).
 
     Returns:
         The run's id, folder, status and summary.
@@ -761,7 +766,8 @@ def run(
             ctx.emit("warning", {"failure_class": "internal", "error": message})
         ctx.summary["status"] = status
         ctx.summary["stages"] = [h["stage"] for h in state.state_history]
-        store.save_snapshot(state)
+        # Keep the paused node the graph saved, so resume knows where to restart.
+        store.save_snapshot(state, store.load_pending(run_id))
         _write_json(ctx.run_dir / SUMMARY_FILE, ctx.summary)
         (ctx.run_dir / REPORT_FILE).write_text(render_report(ctx.summary), encoding="utf-8")
         ctx.emit("artifact", {"files": [SUMMARY_FILE, REPORT_FILE]})
