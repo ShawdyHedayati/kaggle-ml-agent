@@ -1,7 +1,7 @@
 """Demo: write a run with JsonlRunStore, "crash", reopen it, and resume from disk.
 
 Run with `uv run python experiments/16-area-d-store-demo.py`. Output goes to
-`artifacts/demo/<run_id>/` (gitignored).
+`artifacts/store-demo/<run_id>/` (gitignored).
 """
 
 from pathlib import Path
@@ -9,7 +9,7 @@ from pathlib import Path
 from kaggle_ml_agent.agents.models import Event, RunConfig, WorkflowState
 from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
 
-ROOT = Path("artifacts/demo")
+ROOT = Path("artifacts/store-demo")
 
 # 1. Create a run and log three events
 with JsonlRunStore(ROOT) as store:
