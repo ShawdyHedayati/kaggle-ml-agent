@@ -1,5 +1,7 @@
 """Tests for feature importances and FR-015 diagnostics (Area C). Offline, tiny data."""
 
+import dataclasses
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -79,6 +81,23 @@ def test_dummy_baseline_has_no_importances():
     assert report.method is None
     assert report.columns == []
     assert "DummyRegressor" in (report.unavailable_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("estimator", "method"), [("Ridge", "coefficient"), ("RandomForest", "impurity")]
+)
+def test_importances_see_through_the_log_target_wrapper(estimator, method):
+    raw = _split()
+    # log1p needs y > -1, so shift the synthetic target up.
+    split = dataclasses.replace(raw, y_train=raw.y_train + 50, y_test=raw.y_test + 50)
+    fitted = search_and_fit(split, _prep(), estimator, target_transform="log1p")
+
+    report = feature_importances(fitted)
+
+    assert report.method == method
+    assert report.unavailable_reason is None
+    assert report.estimator == estimator
+    assert report.columns[0].feature == "x"
 
 
 def test_ordinal_encoding_keeps_one_feature_per_column():

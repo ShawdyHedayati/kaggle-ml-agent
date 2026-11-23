@@ -139,6 +139,9 @@ def feature_importances(fitted: FittedModel) -> FeatureImportanceReport:
     # `search_and_fit` always builds Pipeline([("prep", ...), ("model", ...)]) and
     # refits it on all of X_train, so both steps here are already fitted.
     model = fitted.pipeline.named_steps["model"]
+    # With target_transform="log1p" the model step is a TransformedTargetRegressor,
+    # which has no importances of its own; the fitted estimator inside it does.
+    model = getattr(model, "regressor_", model)
     prep: ColumnTransformer = fitted.pipeline.named_steps["prep"]
     raw = _raw_importances(model)
     if raw is None:
