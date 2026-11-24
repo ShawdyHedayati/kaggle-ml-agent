@@ -79,7 +79,7 @@ We're building within our means, but these seams let the system grow without rew
 | New model family | add to the planner's allowed set + a tool; graph unchanged |
 | New LLM provider | pydantic-ai model string; no code outside `plan_generator.py` / `supervisors.py` |
 | New storage backend | implement the `RunStore` protocol |
-| New interface (web UI, API, MCP) | call `workflow_harness.run(RunConfig)`; the core is headless |
+| New interface (web UI, API, MCP) | call `workflow_harness.run(config, root)`; the core is headless |
 | New data types | new profiling tools + task types; guarded by `TaskType` enum |
 | HPC / batch | CLI is non-interactive with `--target` and `--task` supplied |
 

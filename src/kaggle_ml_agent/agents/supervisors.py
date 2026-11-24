@@ -27,7 +27,7 @@ from .models import Decision, RunConfig, SupervisorReview, TaskType
 
 # Kept importable from here since the plan gate uses it.
 from .plan_generator import IMBALANCE_THRESHOLD as IMBALANCE_THRESHOLD
-from .plan_generator import ProfileInput, is_imbalanced
+from .plan_generator import ProfileInput, is_imbalanced, supported_candidates
 
 GATES: tuple[str, ...] = ("plan", "pre_execution", "outcome", "final_answer")
 
@@ -134,6 +134,14 @@ def review_plan(
             evidence.append(f"{candidate.estimator} doesn't fit a {task.value} task")
             recommendations.append(f"Swap {candidate.estimator} for a {task.value} model")
 
+    # #41. The Literal allows LightGBM but Area C can't fit it yet, so it would pass
+    # here and fail in search_and_fit. Send it back with the list instead.
+    supported = supported_candidates(task)
+    for candidate in plan.candidates:
+        if candidate.estimator not in supported and candidate.estimator not in wrong:
+            evidence.append(f"Area C can't fit {candidate.estimator} yet")
+            recommendations.append(f"Pick from {', '.join(supported)}")
+
     # The rule the Sprint 0 spike turned up. llama3.1:8b picked plain KFold on
     # an 11% positive class in 15 of 20 plans and every one passed validation.
     imbalanced = is_imbalanced(profile)
@@ -198,8 +206,9 @@ def review_plan(
             ],
         )
 
-    if iteration >= config.max_iterations:
-        evidence.append(f"Revision budget spent ({iteration} of {config.max_iterations})")
+    # max_iterations counts plan attempts, the same as the graph (state-machine.md).
+    if iteration + 1 >= config.max_iterations:
+        evidence.append(f"Revision budget spent (plan {iteration + 1} of {config.max_iterations})")
         return SupervisorReview(
             gate="plan",
             decision=Decision.REJECT,
@@ -493,8 +502,9 @@ def review_outcome(
             ],
         )
 
-    if iteration >= config.max_iterations:
-        evidence.append(f"Revision budget spent ({iteration} of {config.max_iterations})")
+    # max_iterations counts plan attempts, the same as the graph (state-machine.md).
+    if iteration + 1 >= config.max_iterations:
+        evidence.append(f"Revision budget spent (plan {iteration + 1} of {config.max_iterations})")
         return SupervisorReview(
             gate="outcome",
             decision=Decision.REJECT,
@@ -680,8 +690,9 @@ def review_final_answer(
             ],
         )
 
-    if iteration >= config.max_iterations:
-        evidence.append(f"Revision budget spent ({iteration} of {config.max_iterations})")
+    # max_iterations counts plan attempts, the same as the graph (state-machine.md).
+    if iteration + 1 >= config.max_iterations:
+        evidence.append(f"Revision budget spent (plan {iteration + 1} of {config.max_iterations})")
         return SupervisorReview(
             gate="final_answer",
             decision=Decision.REJECT,

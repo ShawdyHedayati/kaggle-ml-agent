@@ -86,6 +86,24 @@ def test_bad_state_file_is_a_usage_error(value, capsys):
     assert "--state-file" in capsys.readouterr().err
 
 
+def test_main_loads_a_dotenv_without_overriding(cars_csv, tmp_path, monkeypatch):
+    import os
+
+    (tmp_path / ".env").write_text(
+        "KMA_FROM_DOTENV=yes\nKMA_ALREADY_SET=dotenv\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("KMA_FROM_DOTENV", raising=False)
+    monkeypatch.setenv("KMA_ALREADY_SET", "shell")
+    state_file = tmp_path / "env" / SNAPSHOT_FILE
+    try:
+        main(["--dataset", str(cars_csv), "--target", "price", "--state-file", str(state_file)])
+        assert os.environ["KMA_FROM_DOTENV"] == "yes"
+        assert os.environ["KMA_ALREADY_SET"] == "shell"
+    finally:
+        os.environ.pop("KMA_FROM_DOTENV", None)
+
+
 def test_runner_defaults_to_linear_and_accepts_graph():
     assert build_parser().parse_args(["--dataset", "d.csv"]).runner == "linear"
     args = build_parser().parse_args(["--dataset", "d.csv", "--runner", "graph"])

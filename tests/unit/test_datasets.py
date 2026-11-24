@@ -106,3 +106,72 @@ def test_download_failures_keep_their_failure_class(tmp_path):
         resolve("owner/cars", tmp_path, no_token)
 
     assert exc.value.kind == "configuration"
+
+
+def test_kaggle_exiting_without_credentials_is_a_configuration_error(tmp_path, monkeypatch):
+    """Kaggle 2.x calls exit(1) with no credentials; that must not end the run (#45 review)."""
+
+    def exits(name):
+        raise SystemExit(1)
+
+    monkeypatch.setattr(datasets.importlib, "import_module", exits)
+
+    with pytest.raises(datasets.DatasetError, match="kaggle auth login") as exc:
+        datasets.kaggle_download("owner/cars", tmp_path)
+
+    assert exc.value.kind == "configuration"
+
+
+def test_interrupted_download_is_downloaded_again(tmp_path):
+    partial = tmp_path / "owner" / "cars"
+    partial.mkdir(parents=True)
+    CARS.to_csv(partial / "half.csv", index=False)  # no .complete marker
+    calls = []
+
+    resolved = resolve("owner/cars", tmp_path, _fake_downloader({"cars.csv": CARS}, calls))
+
+    assert calls == ["owner/cars"]
+    assert resolved.files == ("cars.csv",)
+    assert (partial / datasets.COMPLETE_MARKER).exists()
+
+
+@pytest.mark.parametrize(
+    "text", ["owner/..", "../cars", "./cars", "https://notkaggle.com/datasets/o/c"]
+)
+def test_dot_paths_and_lookalike_hosts_are_not_kaggle_refs(text):
+    assert parse_kaggle_ref(text) is None
+
+
+def test_csv_can_be_picked_by_its_path_inside_the_dataset(tmp_path):
+    download = _fake_downloader({"v1/cars.csv": CARS, "v2/cars.csv": CARS})
+
+    with pytest.raises(datasets.ChooseFileError, match="more than one folder"):
+        resolve("owner/cars/cars.csv", tmp_path, download)
+
+    assert resolve("owner/cars/v2/cars.csv", tmp_path, download).path.parent.name == "v2"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.kaggle.com/datasets/../..",
+        "https://www.kaggle.com/datasets/x/..",
+        "https://www.kaggle.com/datasets/./x",
+    ],
+)
+def test_dot_segments_in_a_url_are_not_a_ref(url):
+    assert parse_kaggle_ref(url) is None
+
+
+def test_resolve_never_deletes_outside_the_cache(tmp_path):
+    cache = tmp_path / "cache"
+    keep = tmp_path / "keep.txt"
+    keep.write_text("x")
+
+    def never_called(ref, folder):
+        raise AssertionError("downloader should not run")
+
+    with pytest.raises(datasets.DatasetError):
+        resolve("https://www.kaggle.com/datasets/../..", cache, downloader=never_called)
+
+    assert keep.exists()

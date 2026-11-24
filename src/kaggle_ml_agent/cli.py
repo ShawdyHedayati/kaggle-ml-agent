@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+from dotenv import find_dotenv, load_dotenv
+
 from kaggle_ml_agent.agents import workflow_harness
 from kaggle_ml_agent.agents.models import RunConfig, TaskType
 from kaggle_ml_agent.memory.jsonl_memory import SNAPSHOT_FILE
@@ -145,6 +147,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         Process exit code (0 on success).
     """
     args = build_parser().parse_args(argv)
+    # Credentials in a .env in the working folder or above it (KAGGLE_USERNAME /
+    # KAGGLE_KEY and friends). Values already in the environment win. Nothing from it
+    # is ever logged.
+    load_dotenv(find_dotenv(usecwd=True), override=False)
     location = run_location(args.state_file)
     config = RunConfig(
         dataset=args.dataset,

@@ -209,6 +209,32 @@ def test_final_answer_leads_with_f1_on_imbalanced_classes(tmp_path):
     }
 
 
+def test_skewed_regression_target_is_fit_on_log1p(tmp_path):
+    # Price-like target: multiplicative effects, long right tail (skew well above 1).
+    rng = np.random.default_rng(0)
+    n = 300
+    hp = rng.uniform(100, 800, n)
+    brand = rng.choice(["a", "b", "c"], n)
+    price = np.exp(8 + hp / 200 + (brand == "a") * 0.5 + rng.normal(0, 0.3, n))
+    path = _csv(tmp_path, pd.DataFrame({"hp": hp, "brand": brand, "price": price}))
+
+    result = _run(tmp_path, path, target="price")
+
+    assert result.summary["target_transform"] == "log1p"
+    with JsonlRunStore(tmp_path / "runs") as store:
+        decisions = [s.event.payload for s in store.read("r1") if s.event.kind == "decision"]
+    assert {"target_transform": "log1p", "reason": "skewed target"} in decisions
+    assert result.status == "completed", result.summary
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "- Target: fit on log1p(price)" in report
+
+
+def test_unskewed_or_classification_target_is_left_alone(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv, target="price")
+
+    assert result.summary["target_transform"] == "none"
+
+
 def _kaggle(files):
     def download(ref, folder):
         for name, df in files.items():
