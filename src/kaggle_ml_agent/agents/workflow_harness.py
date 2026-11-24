@@ -4,11 +4,16 @@ Owner: Area E (Shawdy).
 Requirements: FR-002 (input manifest), FR-018 (events), FR-021 (artifact bundle),
 FR-023 (failure classes), NFR-004 (seed), NFR-014.
 
-`run` drives one run with a linear runner: the same stages as the graph
-(`NODE_ORDER`), called in order, with no LLM. It is a stopgap so the deterministic
-pipeline runs end to end before the graph's nodes are wired to the real tools. Each
-stage is its own function, so a graph node can call the same code later, and the
-harness can switch to `run_workflow` without changing the CLI or the artifacts.
+Each stage in the graph's `NODE_ORDER` is a public function here that takes a
+`RunContext` (`ingest`, `profile`, ..., `persist`). `run` calls them two ways:
+
+- `runner="linear"` (the default): `STAGES` in order, with no LLM. Any gate that
+  doesn't accept ends the run.
+- `runner="graph"`: the pydantic-graph workflow, with the same `RunContext` in
+  `GraphDeps.run`, so each node can call its stage and route on the gate's
+  `Decision` (#46). Until the nodes do that, the graph runner only walks the stubs.
+
+Either way the CLI, the events and the artifacts are the same.
 
 Every stage appends events to the run's JSONL log through the `RunStore`, and the run
 folder ends up with:
@@ -25,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,9 +59,9 @@ from kaggle_ml_agent.agents.supervisors import (
     offline_summary,
     review_final_answer,
     review_outcome,
-    review_plan,
     review_pre_execution,
 )
+from kaggle_ml_agent.agents.supervisors import review_plan as plan_gate
 from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
 from kaggle_ml_agent.memory.repository import RunStore
 from kaggle_ml_agent.ml_tools.eda import (
@@ -65,12 +71,14 @@ from kaggle_ml_agent.ml_tools.eda import (
     profile_dataset,
 )
 from kaggle_ml_agent.ml_tools.framing import infer_task
-from kaggle_ml_agent.ml_tools.metrics import evaluate
+from kaggle_ml_agent.ml_tools.metrics import evaluate as evaluate_model
 from kaggle_ml_agent.ml_tools.modeling import ESTIMATORS, search_and_fit
 from kaggle_ml_agent.ml_tools.preprocessing import build_preprocessor, split_data
 from kaggle_ml_agent.ml_tools.schemas import (
     DatasetProfile,
+    DataSplit,
     EvaluationReport,
+    FittedModel,
     PreprocessingConfig,
     TargetTransform,
     TaskInference,
@@ -138,21 +146,68 @@ class RunResult:
 
 
 @dataclass
-class _Run:
-    """Everything one run carries between stages."""
+class RunContext:
+    """Everything one run carries between stages.
+
+    The stage functions below read their inputs from here and write their results
+    back. The DataFrame, split and fitted models can't be saved in a JSON snapshot,
+    so they live here, not in `WorkflowState`; `state` is what gets snapshotted.
+
+    Attributes:
+        store: Where events and the snapshot go.
+        state: The run's `WorkflowState`.
+        run_dir: The run's folder, for the artifacts.
+        config: The user's inputs (same object as `state.config`).
+        cache: Folder for Kaggle downloads.
+        downloader: Fetches Kaggle datasets.
+        summary: What ends up in `summary.json` and `report.md`.
+    """
 
     store: RunStore
     state: WorkflowState
     run_dir: Path
+    cache: Path
+    downloader: datasets.Downloader = datasets.kaggle_download
     summary: dict[str, Any] = field(default_factory=dict)
+    # Filled in by the stages, in order.
+    df: pd.DataFrame | None = None
+    path: Path | None = None
+    profile: DatasetProfile | None = None
+    framing: TaskInference | None = None
+    planner_input: ProfileInput | None = None
+    plan: ExecutionPlan | None = None
+    split: DataSplit | None = None
+    fitted: dict[str, FittedModel] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    reports: dict[str, EvaluationReport] = field(default_factory=dict)
+    outcome_review: SupervisorReview | None = None
 
-    def enter(self: _Run, stage: str) -> None:
+    @property
+    def config(self: RunContext) -> RunConfig:
+        """The user's inputs."""
+        return self.state.config
+
+    def enter(self: RunContext, stage: str) -> None:
+        """Record moving into a stage, the same way the graph's nodes do.
+
+        The linear runner calls this before each stage. A graph node uses its own
+        `enter` instead, so the stage functions never call it themselves.
+
+        Args:
+            stage: The stage's name from `NODE_ORDER`.
+        """
         previous = self.state.current_stage if self.state.state_history else None
         self.state.current_stage = stage
-        self.state.state_history.append({"stage": stage, "iteration": self.state.current_iteration})
         self.emit("transition", {"from": previous, "to": stage})
+        self.state.state_history.append({"stage": stage, "iteration": self.state.current_iteration})
 
-    def emit(self: _Run, kind: str, payload: dict[str, Any]) -> None:
+    def emit(self: RunContext, kind: str, payload: dict[str, Any]) -> None:
+        """Append one event to the run's log, tagged with the current stage.
+
+        Args:
+            kind: Event kind, for example `tool_call` or `warning`.
+            payload: JSON-safe details.
+        """
         self.store.append_event(
             Event(
                 run_id=self.state.run_id,
@@ -162,11 +217,26 @@ class _Run:
             )
         )
 
-    def review(self: _Run, review: SupervisorReview) -> SupervisorReview:
+    def review(self: RunContext, review: SupervisorReview) -> SupervisorReview:
+        """Record a gate's review in the state, the log and the summary.
+
+        Args:
+            review: What the gate returned.
+
+        Returns:
+            The same review.
+        """
         self.state.validation_critique_log.append(review)
         self.emit("review", review.model_dump(mode="json"))
         self.summary.setdefault("reviews", []).append(review.model_dump(mode="json"))
         return review
+
+
+def _need[T](value: T | None, what: str) -> T:
+    # A stage ran before the one that makes its input: a wiring bug, not a data problem.
+    if value is None:
+        raise RuntimeError(f"{what} isn't set; a stage ran out of order")
+    return value
 
 
 def sha256_of(path: Path) -> str:
@@ -221,12 +291,18 @@ def _read_csv(path: Path) -> tuple[pd.DataFrame, str]:
     raise StageError("input", f"Could not read {path.name}: unknown text encoding")
 
 
-def _ingest(
-    run: _Run, config: RunConfig, cache: Path, downloader: datasets.Downloader
-) -> tuple[pd.DataFrame, Path]:
-    run.enter("ingest")
+# ---------- stages ----------
+# One function per stage in NODE_ORDER. Each takes the RunContext, reads what earlier
+# stages left there, and writes its own results back. The two gate stages and persist
+# return the gate's Decision for the caller to route on. They raise StageError or
+# NeedsInputError to stop the run; neither runner catches them per stage.
+
+
+def ingest(ctx: RunContext) -> None:
+    """Resolve `--dataset`, record the manifest (FR-002), and load the CSV."""
+    config = ctx.config
     try:
-        resolved = datasets.resolve(config.dataset, cache, downloader)
+        resolved = datasets.resolve(config.dataset, ctx.cache, ctx.downloader)
     except datasets.ChooseFileError as exc:
         raise NeedsInputError(str(exc)) from exc
     except datasets.DatasetError as exc:
@@ -234,7 +310,7 @@ def _ingest(
         raise StageError(kind, str(exc)) from exc
     path = resolved.path
     if resolved.source == "kaggle":
-        run.emit(
+        ctx.emit(
             "tool_call",
             {
                 "tool": "kaggle_download",
@@ -251,106 +327,121 @@ def _ingest(
     )
     df, encoding = _read_csv(path)
     if encoding != ENCODINGS[0]:
-        run.emit("warning", {"file": path.name, "encoding": encoding, "reason": "not UTF-8"})
+        ctx.emit("warning", {"file": path.name, "encoding": encoding, "reason": "not UTF-8"})
     manifest.update(encoding=encoding)
     manifest.update(n_rows=len(df), n_columns=df.shape[1], columns=[str(c) for c in df.columns])
-    _write_json(run.run_dir / MANIFEST_FILE, manifest)
-    run.emit("artifact", {"file": MANIFEST_FILE, "sha256": manifest["sha256"]})
-    run.summary["input"] = {
+    _write_json(ctx.run_dir / MANIFEST_FILE, manifest)
+    ctx.emit("artifact", {"file": MANIFEST_FILE, "sha256": manifest["sha256"]})
+    ctx.summary["input"] = {
         k: manifest[k] for k in ("file_name", "sha256", "n_rows", "n_columns", "kaggle_ref")
     }
-    return df, path
+    ctx.df, ctx.path = df, path
 
 
-def _profile(
-    run: _Run, df: pd.DataFrame, target: str | None
-) -> tuple[pd.DataFrame, DatasetProfile]:
-    run.enter("profile")
+def profile(ctx: RunContext) -> None:
+    """Profile the data, converting numbers stored as text first (FR-003, FR-004)."""
+    df = _need(ctx.df, "The data")
+    target = ctx.config.target
     try:
-        profile = profile_dataset(df, target=target)
+        result = profile_dataset(df, target=target)
         # Numbers stored as text ("$161,000") are converted once, then profiled again.
-        if profile.numeric_like_text_columns:
-            df, reports = coerce_numeric_columns(df, profile.numeric_like_text_columns)
-            run.emit(
+        if result.numeric_like_text_columns:
+            df, reports = coerce_numeric_columns(df, result.numeric_like_text_columns)
+            ctx.emit(
                 "tool_call",
                 {"tool": "coerce_numeric_columns", "reports": [r.model_dump() for r in reports]},
             )
-            run.summary["coerced_columns"] = [r.model_dump() for r in reports]
-            profile = profile_dataset(df, target=target)
+            ctx.summary["coerced_columns"] = [r.model_dump() for r in reports]
+            result = profile_dataset(df, target=target)
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
-    run.emit(
+    ctx.emit(
         "tool_call",
         {
             "tool": "profile_dataset",
-            "n_rows": profile.n_rows,
-            "excluded_columns": profile.excluded_columns,
-            "recommendations": profile.recommendations,
+            "n_rows": result.n_rows,
+            "excluded_columns": result.excluded_columns,
+            "recommendations": result.recommendations,
         },
     )
-    run.summary["profile"] = {
-        "n_rows": profile.n_rows,
-        "n_columns": profile.n_columns,
-        "numeric_columns": profile.numeric_columns,
-        "categorical_columns": profile.categorical_columns,
-        "excluded_columns": profile.excluded_columns,
-        "observations": profile.observations,
-        "recommendations": profile.recommendations,
+    ctx.summary["profile"] = {
+        "n_rows": result.n_rows,
+        "n_columns": result.n_columns,
+        "numeric_columns": result.numeric_columns,
+        "categorical_columns": result.categorical_columns,
+        "excluded_columns": result.excluded_columns,
+        "observations": result.observations,
+        "recommendations": result.recommendations,
     }
-    return df, profile
+    ctx.df, ctx.profile = df, result
 
 
-def _frame_task(run: _Run, profile: DatasetProfile, config: RunConfig) -> TaskInference:
-    run.enter("frame_task")
+def frame_task(ctx: RunContext) -> None:
+    """Decide regression or classification (FR-005), or ask via NeedsInputError (FR-6.2)."""
+    data_profile = _need(ctx.profile, "The profile")
+    config = ctx.config
     if config.target is None:
-        usable = profile.numeric_columns + profile.categorical_columns
+        usable = data_profile.numeric_columns + data_profile.categorical_columns
         raise NeedsInputError(f"Which column is the target? Pass --target. Columns: {usable}")
     try:
-        framing = infer_task(profile, task=config.task)
+        framing = infer_task(data_profile, task=config.task)
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
     if framing.needs_confirmation:
         raise NeedsInputError(
             f"{framing.reason}. Pass --task regression or --task classification to confirm."
         )
-    run.emit("tool_call", {"tool": "infer_task", **framing.model_dump(mode="json")})
-    run.summary["framing"] = {
+    ctx.emit("tool_call", {"tool": "infer_task", **framing.model_dump(mode="json")})
+    ctx.summary["framing"] = {
         "task_type": framing.task_type.value,
         "target": framing.target_column,
         "reason": framing.reason,
         "evidence": framing.evidence,
     }
-    return framing
+    ctx.framing = framing
 
 
-def _plan(run: _Run, planner_input: ProfileInput, config: RunConfig) -> ExecutionPlan:
-    run.enter("plan")
+def plan(ctx: RunContext) -> None:
+    """Build the planner input and the plan (Area A, offline with `--provider none`)."""
+    config = ctx.config
+    planner_input = profile_input_from(
+        _need(ctx.profile, "The profile"), _need(ctx.framing, "The framing")
+    )
     try:
-        plan = generate_plan(planner_input, config)
+        result = generate_plan(planner_input, config)
     except NotImplementedError as exc:
         raise StageError(
             "configuration",
             f"--provider {config.provider} can't run from the CLI yet. Use --provider none.",
         ) from exc
-    run.emit("tool_call", {"tool": "generate_plan", "plan": plan.model_dump(mode="json")})
-    run.summary["plan"] = {
-        "baseline": plan.baseline,
-        "candidates": [c.estimator for c in plan.candidates],
-        "cv": f"{plan.cv.strategy}, {plan.cv.n_splits} folds",
-        "scoring": plan.cv.scoring,
+    ctx.emit("tool_call", {"tool": "generate_plan", "plan": result.model_dump(mode="json")})
+    ctx.summary["plan"] = {
+        "baseline": result.baseline,
+        "candidates": [c.estimator for c in result.candidates],
+        "cv": f"{result.cv.strategy}, {result.cv.n_splits} folds",
+        "scoring": result.cv.scoring,
     }
-    return plan
+    ctx.planner_input, ctx.plan = planner_input, result
 
 
-def _review_plan(
-    run: _Run, plan: ExecutionPlan, planner_input: ProfileInput, path: Path, config: RunConfig
-) -> bool:
-    run.enter("review_plan")
-    plan_review = run.review(review_plan(plan, planner_input, config, run.state.current_iteration))
-    pre_review = run.review(review_pre_execution(path, plan))
-    # The offline planner returns the same plan every time, so a revise can't be fixed
-    # by planning again. The run ends with the gate's evidence instead of looping.
-    return plan_review.decision is Decision.ACCEPT and pre_review.decision is Decision.ACCEPT
+def _combined(*decisions: Decision) -> Decision:
+    # Reject beats revise beats accept.
+    if Decision.REJECT in decisions:
+        return Decision.REJECT
+    if Decision.REVISE in decisions:
+        return Decision.REVISE
+    return Decision.ACCEPT
+
+
+def review_plan(ctx: RunContext) -> Decision:
+    """Plan gate, then pre-execution gate. Returns the stricter of the two decisions."""
+    current = _need(ctx.plan, "The plan")
+    planner_input = _need(ctx.planner_input, "The planner input")
+    plan_review = ctx.review(
+        plan_gate(current, planner_input, ctx.config, ctx.state.current_iteration)
+    )
+    pre_review = ctx.review(review_pre_execution(_need(ctx.path, "The dataset path"), current))
+    return _combined(plan_review.decision, pre_review.decision)
 
 
 def _target_transform(profile: DatasetProfile, framing: TaskInference) -> TargetTransform:
@@ -370,43 +461,39 @@ def _target_transform(profile: DatasetProfile, framing: TaskInference) -> Target
     return "log1p" if target.skew > SKEW_WARNING else "none"
 
 
-def _prepare_and_search(
-    run: _Run,
-    df: pd.DataFrame,
-    framing: TaskInference,
-    plan: ExecutionPlan,
-    target_transform: TargetTransform = "none",
-) -> tuple[dict[str, Any], list[str]]:
-    run.enter("prepare_and_search")
-    run.summary["target_transform"] = target_transform
+def prepare_and_search(ctx: RunContext) -> None:
+    """Split, build the preprocessor, and fit the baseline and each candidate (Area C)."""
+    framing = _need(ctx.framing, "The framing")
+    current = _need(ctx.plan, "The plan")
+    target_transform = _target_transform(_need(ctx.profile, "The profile"), framing)
+    ctx.summary["target_transform"] = target_transform
     if target_transform != "none":
-        run.emit("decision", {"target_transform": target_transform, "reason": "skewed target"})
-    options = plan.preprocessing.model_dump(exclude={"scaling_reason"})
+        ctx.emit("decision", {"target_transform": target_transform, "reason": "skewed target"})
+    options = current.preprocessing.model_dump(exclude={"scaling_reason"})
     preprocessor = build_preprocessor(
         framing.numeric_columns, framing.categorical_columns, PreprocessingConfig(**options)
     )
     try:
         # True means "stratify if possible"; split_data falls back with a note.
         split = split_data(
-            df,
+            _need(ctx.df, "The data"),
             framing,
-            test_size=plan.split.test_size,
-            seed=plan.split.random_state,
-            stratify=None if plan.split.stratify else False,
+            test_size=current.split.test_size,
+            seed=current.split.random_state,
+            stratify=None if current.split.stratify else False,
         )
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
-    run.emit("tool_call", {"tool": "split_data", **split.summary.model_dump(mode="json")})
-    run.summary["split"] = split.summary.model_dump(mode="json")
+    ctx.emit("tool_call", {"tool": "split_data", **split.summary.model_dump(mode="json")})
+    ctx.summary["split"] = split.summary.model_dump(mode="json")
 
-    fitted: dict[str, Any] = {}
+    fitted: dict[str, FittedModel] = {}
     errors: list[str] = []
-    models = [(plan.baseline, {}), *((c.estimator, c.param_grid) for c in plan.candidates)]
-    task = framing.task_type
+    models = [(current.baseline, {}), *((c.estimator, c.param_grid) for c in current.candidates)]
     for name, grid in models:
-        if (name, task) not in ESTIMATORS:
+        if (name, framing.task_type) not in ESTIMATORS:
             errors.append(f"{name} is in the plan but not on Area C's allow-list yet")
-            run.emit("warning", {"estimator": name, "reason": errors[-1]})
+            ctx.emit("warning", {"estimator": name, "reason": errors[-1]})
             continue
         try:
             model = search_and_fit(
@@ -414,61 +501,84 @@ def _prepare_and_search(
                 preprocessor,
                 name,
                 grid,
-                cv_folds=plan.cv.n_splits,
-                scoring=plan.cv.scoring,
-                max_combinations=plan.cv.max_param_combinations,
+                cv_folds=current.cv.n_splits,
+                scoring=current.cv.scoring,
+                max_combinations=current.cv.max_param_combinations,
                 target_transform=target_transform,
             )
         except ValueError as exc:
             errors.append(f"{name}: {exc}")
-            run.emit("warning", {"estimator": name, "reason": str(exc)})
+            ctx.emit("warning", {"estimator": name, "reason": str(exc)})
             continue
         fitted[name] = model
-        run.emit("tool_call", {"tool": "search_and_fit", **model.result.model_dump(mode="json")})
-    if plan.baseline not in fitted:
-        raise StageError("model", f"The baseline {plan.baseline} could not be fitted: {errors}")
-    return {"split": split, "fitted": fitted}, errors
+        ctx.emit("tool_call", {"tool": "search_and_fit", **model.result.model_dump(mode="json")})
+    if current.baseline not in fitted:
+        raise StageError("model", f"The baseline {current.baseline} could not be fitted: {errors}")
+    ctx.split, ctx.fitted, ctx.errors = split, fitted, errors
 
 
-def _evaluate(run: _Run, prepared: dict[str, Any]) -> dict[str, EvaluationReport]:
-    run.enter("evaluate")
-    reports = {
-        name: evaluate(model, prepared["split"]) for name, model in prepared["fitted"].items()
-    }
+def evaluate(ctx: RunContext) -> None:
+    """Score every fitted model on the test set (FR-014)."""
+    split = _need(ctx.split, "The split")
+    reports = {name: evaluate_model(model, split) for name, model in ctx.fitted.items()}
     for report in reports.values():
         payload = report.model_dump(mode="json")
-        run.emit("metric", payload)
-        run.state.cv_results.append(payload)
-    return reports
+        ctx.emit("metric", payload)
+        ctx.state.cv_results.append(payload)
+    ctx.summary["results"] = _results_table(reports, _need(ctx.plan, "The plan").baseline)
+    ctx.reports = reports
 
 
-@dataclass
-class _Outcome:
-    """The outcome gate's verdict plus the results it judged, for the final answer gate."""
-
-    review: SupervisorReview
-    baseline: EvaluationInput
-    candidates: list[EvaluationInput]
-
-
-def _review_result(
-    run: _Run,
-    reports: dict[str, EvaluationReport],
-    plan: ExecutionPlan,
-    config: RunConfig,
-    errors: list[str],
-) -> _Outcome:
-    run.enter("review_result")
-    baseline = EvaluationInput.model_validate(reports[plan.baseline].model_dump())
+def _evaluation_inputs(
+    ctx: RunContext,
+) -> tuple[EvaluationInput, list[EvaluationInput]]:
+    baseline_name = _need(ctx.plan, "The plan").baseline
+    baseline = EvaluationInput.model_validate(ctx.reports[baseline_name].model_dump())
     candidates = [
         EvaluationInput.model_validate(r.model_dump())
-        for name, r in reports.items()
-        if name != plan.baseline
+        for name, r in ctx.reports.items()
+        if name != baseline_name
     ]
-    review = run.review(
-        review_outcome(candidates, baseline, plan, config, run.state.current_iteration, errors)
+    return baseline, candidates
+
+
+def review_result(ctx: RunContext) -> Decision:
+    """Outcome gate (Area A) on the evaluated models."""
+    baseline, candidates = _evaluation_inputs(ctx)
+    review = ctx.review(
+        review_outcome(
+            candidates,
+            baseline,
+            _need(ctx.plan, "The plan"),
+            ctx.config,
+            ctx.state.current_iteration,
+            ctx.errors,
+        )
     )
-    return _Outcome(review=review, baseline=baseline, candidates=candidates)
+    ctx.outcome_review = review
+    return review.decision
+
+
+def persist(ctx: RunContext) -> Decision:
+    """Write the final summary and check it with the final answer gate (FR-6.1, FR-016)."""
+    current = _need(ctx.plan, "The plan")
+    baseline, candidates = _evaluation_inputs(ctx)
+    summary = offline_summary(candidates, baseline, current, warnings=ctx.errors)
+    review = ctx.review(
+        review_final_answer(
+            summary,
+            candidates,
+            baseline,
+            current,
+            _need(ctx.outcome_review, "The outcome review"),
+            ctx.config,
+            ctx.state.current_iteration,
+        )
+    )
+    if review.decision is Decision.ACCEPT:
+        ctx.summary["final_answer"] = summary.model_dump(mode="json")
+        ctx.emit("artifact", {"final_answer": summary.text})
+    return review.decision
 
 
 def _results_table(reports: dict[str, EvaluationReport], baseline: str) -> list[dict[str, Any]]:
@@ -485,28 +595,42 @@ def _results_table(reports: dict[str, EvaluationReport], baseline: str) -> list[
     return rows
 
 
-def _persist(
-    run: _Run, outcome: _Outcome, plan: ExecutionPlan, config: RunConfig, errors: list[str]
-) -> bool:
-    """Write the final summary and check it with the final answer gate (FR-6.1, FR-016)."""
-    run.enter("persist")
-    summary = offline_summary(outcome.candidates, outcome.baseline, plan, warnings=errors)
-    review = run.review(
-        review_final_answer(
-            summary,
-            outcome.candidates,
-            outcome.baseline,
-            plan,
-            outcome.review,
-            config,
-            run.state.current_iteration,
-        )
-    )
-    if review.decision is not Decision.ACCEPT:
-        return False
-    run.summary["final_answer"] = summary.model_dump(mode="json")
-    run.emit("artifact", {"final_answer": summary.text})
-    return True
+Stage = Callable[[RunContext], Decision | None]
+
+# NODE_ORDER, with the function each stage runs. A stage that returns a Decision is a
+# gate: anything but ACCEPT ends the linear run as rejected.
+STAGES: tuple[tuple[str, Stage], ...] = (
+    ("ingest", ingest),
+    ("profile", profile),
+    ("frame_task", frame_task),
+    ("plan", plan),
+    ("review_plan", review_plan),
+    ("prepare_and_search", prepare_and_search),
+    ("evaluate", evaluate),
+    ("review_result", review_result),
+    ("persist", persist),
+)
+
+
+def _run_linear(ctx: RunContext) -> RunOutcome:
+    for name, stage in STAGES:
+        ctx.enter(name)
+        decision = stage(ctx)
+        # The offline planner returns the same plan every time, so a revise can't be
+        # fixed by planning again. The run ends with the gate's evidence instead.
+        if decision is not None and decision is not Decision.ACCEPT:
+            return RunOutcome.REJECTED
+    return RunOutcome.COMPLETED
+
+
+def _run_graph(ctx: RunContext) -> RunOutcome | None:
+    # Imported here: the graph imports this module for the stage functions.
+    from kaggle_ml_agent.agents.workflow_graph import GraphDeps, run_workflow_sync
+
+    state = run_workflow_sync(ctx.state, GraphDeps(store=ctx.store, run=ctx))
+    if state.outcome is None and state.current_stage == "ask_user":
+        raise NeedsInputError("The graph paused to ask which column is the target.")
+    return state.outcome
 
 
 def _fmt(value: object) -> str:
@@ -614,11 +738,15 @@ def _open_store(root: Path, run_id: str | None) -> tuple[JsonlRunStore, str]:
     return store, store.create_run(run_id)
 
 
+Runner = Literal["linear", "graph"]
+
+
 def run(
     config: RunConfig,
     root: Path,
     run_id: str | None = None,
     downloader: datasets.Downloader = datasets.kaggle_download,
+    runner: Runner = "linear",
 ) -> RunResult:
     """Run the deterministic pipeline once, end to end, and write the artifacts.
 
@@ -627,6 +755,9 @@ def run(
         root: Run store root (`RunLocation.root` from the CLI).
         run_id: Run folder name, or None to let the store pick one.
         downloader: Fetches Kaggle datasets. Injected so tests stay offline.
+        runner: `linear` calls `STAGES` in order. `graph` runs the pydantic-graph
+            workflow with this run's context in its deps; its nodes don't call the
+            stages yet (#46).
 
     Returns:
         The run's id, folder, status and summary.
@@ -638,48 +769,37 @@ def run(
     store, run_id = _open_store(root, run_id)
     with store:
         state = WorkflowState(run_id=run_id, config=config, current_stage="ingest")
-        current = _Run(store=store, state=state, run_dir=root / run_id)
-        current.summary.update(run_id=run_id, seed=config.seed, provider=config.provider)
+        ctx = RunContext(
+            store=store,
+            state=state,
+            run_dir=root / run_id,
+            cache=root / DATASET_CACHE,
+            downloader=downloader,
+        )
+        ctx.summary.update(run_id=run_id, seed=config.seed, provider=config.provider, runner=runner)
         status = "failed"
         try:
-            df, path = _ingest(current, config, root / DATASET_CACHE, downloader)
-            df, profile = _profile(current, df, config.target)
-            framing = _frame_task(current, profile, config)
-            planner_input = profile_input_from(profile, framing)
-            plan = _plan(current, planner_input, config)
-            if _review_plan(current, plan, planner_input, path, config):
-                prepared, errors = _prepare_and_search(
-                    current, df, framing, plan, _target_transform(profile, framing)
-                )
-                reports = _evaluate(current, prepared)
-                current.summary["results"] = _results_table(reports, plan.baseline)
-                outcome = _review_result(current, reports, plan, config, errors)
-                if outcome.review.decision is Decision.ACCEPT and _persist(
-                    current, outcome, plan, config, errors
-                ):
-                    state.outcome, status = RunOutcome.COMPLETED, "completed"
-                else:
-                    state.outcome, status = RunOutcome.REJECTED, "rejected"
-            else:
-                state.outcome, status = RunOutcome.REJECTED, "rejected"
+            outcome = _run_graph(ctx) if runner == "graph" else _run_linear(ctx)
+            state.outcome = outcome
+            status = "completed" if outcome is RunOutcome.COMPLETED else "rejected"
         except NeedsInputError as exc:
             status = "needs_input"
-            current.summary["message"] = str(exc)
-            current.emit("warning", {"needs_input": str(exc)})
+            ctx.summary["message"] = str(exc)
+            ctx.emit("warning", {"needs_input": str(exc)})
         except StageError as exc:
             state.outcome = RunOutcome.FAILED
-            current.summary.update(failure_class=exc.failure_class, message=str(exc))
-            current.emit("warning", {"failure_class": exc.failure_class, "error": str(exc)})
+            ctx.summary.update(failure_class=exc.failure_class, message=str(exc))
+            ctx.emit("warning", {"failure_class": exc.failure_class, "error": str(exc)})
         except Exception as exc:
             # Anything unexpected is still recorded, as an internal failure (FR-023).
             state.outcome = RunOutcome.FAILED
             message = f"{type(exc).__name__}: {exc}"
-            current.summary.update(failure_class="internal", message=message)
-            current.emit("warning", {"failure_class": "internal", "error": message})
-        current.summary["status"] = status
-        current.summary["stages"] = [h["stage"] for h in state.state_history]
+            ctx.summary.update(failure_class="internal", message=message)
+            ctx.emit("warning", {"failure_class": "internal", "error": message})
+        ctx.summary["status"] = status
+        ctx.summary["stages"] = [h["stage"] for h in state.state_history]
         store.save_snapshot(state)
-        _write_json(current.run_dir / SUMMARY_FILE, current.summary)
-        (current.run_dir / REPORT_FILE).write_text(render_report(current.summary), encoding="utf-8")
-        current.emit("artifact", {"files": [SUMMARY_FILE, REPORT_FILE]})
-    return RunResult(run_id=run_id, run_dir=current.run_dir, status=status, summary=current.summary)
+        _write_json(ctx.run_dir / SUMMARY_FILE, ctx.summary)
+        (ctx.run_dir / REPORT_FILE).write_text(render_report(ctx.summary), encoding="utf-8")
+        ctx.emit("artifact", {"files": [SUMMARY_FILE, REPORT_FILE]})
+    return RunResult(run_id=run_id, run_dir=ctx.run_dir, status=status, summary=ctx.summary)

@@ -26,7 +26,7 @@ All in `src/kaggle_ml_agent/agents/workflow_graph.py`.
 | Function / class | Signature | Notes |
 | -- | -- | -- |
 | `NODE_ORDER` | `tuple[str, ...]` | The nine FR-017 stages in happy-path order. |
-| `GraphDeps` | `@dataclass GraphDeps(store: RunStore, plan_gate: Gate = accept, result_gate: Gate = accept)` | Services passed to every node as `ctx.deps`. Never saved in snapshots. `plan_gate` / `result_gate` are stand-ins (`Callable[[WorkflowState], Decision]`) until Area A's gates are wired in. |
+| `GraphDeps` | `@dataclass GraphDeps(store: RunStore, plan_gate: Gate = accept, result_gate: Gate = accept, run: RunContext \| None = None)` | Services passed to every node as `ctx.deps`. Never saved in snapshots. `plan_gate` / `result_gate` are stand-ins (`Callable[[WorkflowState], Decision]`) until Area A's gates are wired in. `run` is the harness's `RunContext` when the CLI starts the run (`--runner graph`); a node calls its stage with it, for example `workflow_harness.profile(ctx.deps.run)` (#46). |
 | `WorkflowNode` | `class WorkflowNode(BaseNode[WorkflowState, GraphDeps, WorkflowState])` | Base for every node. `name` is the snake_case stage name and is also the graph node ID. `enter(ctx)` records the transition. |
 | Node classes | `Ingest`, `Profile`, `FrameTask`, `AskUser`, `Plan`, `ReviewPlan`, `PrepareAndSearch`, `Evaluate`, `ReviewResult`, `Persist` | Each `run` return type lists its legal next states (FR-017). `AskUser.question` is the only node field; it is not persisted yet (see Known limitations). |
 | `build_graph` | `build_graph() -> Graph` | Builds the graph with `GraphBuilder`: start edge to `Ingest`, other edges from return hints. |
@@ -154,3 +154,4 @@ is `AskUser`, it sets `current_stage = "ask_user"`, saves a snapshot, and return
 - 2026-10-14: purpose, requirements, planned interface, and spike diagram added
 - 2026-10-25: skeleton graph with stub nodes, transitions table, replan budget, ask_user pause
 - 2026-11-02: final snapshot on every terminal outcome; transition events use the stage entered; removed spike diagram
+- 2026-11-17: `GraphDeps.run` added so nodes can call the harness's stage functions (Area E, #46 prep)

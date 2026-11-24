@@ -102,3 +102,9 @@ def test_main_loads_a_dotenv_without_overriding(cars_csv, tmp_path, monkeypatch)
         assert os.environ["KMA_ALREADY_SET"] == "shell"
     finally:
         os.environ.pop("KMA_FROM_DOTENV", None)
+
+
+def test_runner_defaults_to_linear_and_accepts_graph():
+    assert build_parser().parse_args(["--dataset", "d.csv"]).runner == "linear"
+    args = build_parser().parse_args(["--dataset", "d.csv", "--runner", "graph"])
+    assert args.runner == "graph"

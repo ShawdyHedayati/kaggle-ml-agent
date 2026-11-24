@@ -127,6 +127,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", help="Target column. Asked interactively if ambiguous.")
     parser.add_argument("--task", choices=("regression", "classification"), help="Force task.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (NFR-004).")
+    parser.add_argument(
+        "--runner",
+        choices=("linear", "graph"),
+        default="linear",
+        help="linear runs the stages in order. graph runs the pydantic-graph workflow; "
+        "its nodes are still stubs until #46.",
+    )
     return parser
 
 
@@ -153,9 +160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_iterations=args.max_iterations,
         seed=args.seed,
     )
-    # Linear runner for now; the harness switches to the graph once its nodes are wired.
     try:
-        result = workflow_harness.run(config, location.root, location.run_id)
+        result = workflow_harness.run(config, location.root, location.run_id, runner=args.runner)
     except workflow_harness.StageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return workflow_harness.EXIT_CODES["failed"]
