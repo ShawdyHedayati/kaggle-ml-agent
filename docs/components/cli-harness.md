@@ -20,8 +20,10 @@ return a `Decision`. The harness runs them two ways (`--runner`):
 
 - **`linear`** (default): `STAGES` in order. Any gate that doesn't accept ends the run.
 - **`graph`**: the pydantic-graph workflow, with the `RunContext` in `GraphDeps.run`.
-  Each node is meant to call its stage and route on the `Decision` (#46). Until then
-  the nodes are stubs, so a graph run walks the stages without doing the work.
+  Each node calls its stage and routes on the `Decision` (#46); a revise replans,
+  bounded by `--max-iterations`. When the graph pauses for `ask_user`, the question
+  comes from the snapshot's pending node (`pending_question`), and the final snapshot
+  keeps that pending node.
 
 The CLI, the events and the artifacts are the same either way.
 
@@ -212,8 +214,9 @@ ref end to end with the fake downloader.
 scikit-learn datasets offline and prints one line each.
 
 ## Known limitations
-- `--runner graph` walks stub nodes until #46 wires them to the stages. The parity test
-  in `test_workflow_harness.py` (`xfail` until then) says when it's done.
+- `--runner graph` is not the default yet: it switches once `resume_workflow` exists.
+  The parity test in `test_workflow_harness.py` checks both runners agree on
+  `cars_small.csv`.
 - No resume: an existing run is refused rather than resumed.
 - Kaggle competitions (`kaggle.com/competitions/...`) aren't supported, only datasets.
 - The cache doesn't notice a newer version of a Kaggle dataset; delete
@@ -242,6 +245,8 @@ scikit-learn datasets offline and prints one line each.
   report lists numbers read from text
 - 2026-11-17: stages are public functions on a `RunContext`; `--runner linear|graph`;
   `GraphDeps.run` carries the context to the graph (#46 prep)
+- 2026-11-21: the graph's nodes call the stages (#46); a graph pause reports the real
+  question and the final snapshot keeps the pending `ask_user` node
 - 2026-11-18: review on #45: missing Kaggle credentials are a `configuration` failure
   instead of exiting; `.env` is loaded; downloads are complete-or-redone; CSVs can be
   picked by path; `.`/`..` refs rejected

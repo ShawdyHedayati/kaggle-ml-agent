@@ -2,34 +2,35 @@
 
 Owner: Area B (Isak).
 Requirements: FR-017 (explicit nodes), FR-018 (transition events), FR-6.2 (ask_user),
+FR-019 (pending node saved for resume), NFR-003 (route on typed decisions),
 NFR-007 (bounded retries).
 
-Sprint 1 skeleton. Every node is a stub: it records a transition and routes to the
-next node, but does not call ml_tools or the real supervisor gates yet. The routing
-is real: each node's ``run`` return type is its list of legal next states (FR-017),
-and pydantic-graph builds the edges from those hints.
+Each node records its transition, calls the harness stage with its name
+(``workflow_harness.STAGES``), and routes on the result. Gate stages return a typed
+``Decision``; the node routes on that alone, never on model text (NFR-003). Each
+node's ``run`` return type is its list of legal next states (FR-017), and
+pydantic-graph builds the edges from those hints.
 
 Rules:
-    * Nodes call deterministic functions from ml_tools; they never hold ML logic.
+    * Nodes hold no ML logic. The work happens in the stage functions, which call
+      ml_tools and Area A's gates.
     * Replan loops are bounded by RunConfig.max_iterations.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from functools import cache
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 from pydantic_graph import BaseNode, End, EndMarker, Graph, GraphBuilder, GraphRunContext
 
 from kaggle_ml_agent.agents.models import Decision, Event, RunOutcome, WorkflowState
+from kaggle_ml_agent.agents.workflow_harness import STAGES, NeedsInputError, RunContext, Stage
+from kaggle_ml_agent.memory.node_registry import NodeRegistry
 from kaggle_ml_agent.memory.repository import RunStore
-
-if TYPE_CHECKING:
-    # Annotation only: the harness imports this module to run the graph.
-    from kaggle_ml_agent.agents.workflow_harness import RunContext
 
 NODE_ORDER: tuple[str, ...] = (
     "ingest",
@@ -43,32 +44,23 @@ NODE_ORDER: tuple[str, ...] = (
     "persist",
 )
 
-Gate = Callable[[WorkflowState], Decision]
-
-
-def _always_accept(state: WorkflowState) -> Decision:
-    """Stand-in gate that accepts everything."""
-    return Decision.ACCEPT
-
 
 @dataclass
 class GraphDeps:
     """Services the nodes use. Passed in per run and never saved in a snapshot.
 
     Attributes:
-        store: Where events and snapshots go (Area D's RunStore protocol).
-        plan_gate: Stand-in for the plan gate until Area A's ``review_plan`` is wired in.
-        result_gate: Stand-in for the outcome gate until Area A writes it.
-        run: The harness's context for this run, when the CLI starts it. Nodes call
-            the stage with their name from `workflow_harness` with it, for example
-            `workflow_harness.profile(ctx.deps.run)` (#46). None in the graph's own
-            unit tests.
+        store: Where events and snapshots go. Must be ``run.store``.
+        run: The harness's context for this run. Stages read their inputs from it
+            and write their results to it; ``run.state`` must be the state the
+            graph runs on.
+        stages: The function each node calls, by stage name. Defaults to the
+            harness's ``STAGES``; tests pass fakes to script gate decisions.
     """
 
     store: RunStore
-    plan_gate: Gate = _always_accept
-    result_gate: Gate = _always_accept
-    run: RunContext | None = None
+    run: RunContext
+    stages: Mapping[str, Stage] = field(default_factory=lambda: dict(STAGES))
 
 
 Ctx = GraphRunContext[WorkflowState, GraphDeps]
@@ -96,6 +88,26 @@ class WorkflowNode(BaseNode[WorkflowState, GraphDeps, WorkflowState]):
         state.current_stage = self.name
         _emit(ctx, kind="transition", payload={"from": previous, "to": self.name})
         state.state_history.append({"stage": self.name, "iteration": state.current_iteration})
+
+    def call_stage(self: WorkflowNode, ctx: Ctx) -> Decision | None:
+        """Enter this node, then run the harness stage with the same name.
+
+        Returns:
+            The stage's ``Decision`` if it is a gate, otherwise None.
+        """
+        self.enter(ctx)
+        return ctx.deps.stages[self.name](ctx.deps.run)
+
+    def call_gate(self: WorkflowNode, ctx: Ctx) -> Decision:
+        """Like ``call_stage``, for a stage that must return a ``Decision``.
+
+        Raises:
+            RuntimeError: If the stage returned no decision (a wiring bug).
+        """
+        decision = self.call_stage(ctx)
+        if decision is None:
+            raise RuntimeError(f"Stage {self.name!r} is a gate but returned no Decision")
+        return decision
 
 
 def _emit(ctx: Ctx, kind: str, payload: dict[str, object]) -> None:
@@ -126,39 +138,44 @@ def _replan_or_reject(ctx: Ctx, decision: Decision) -> Plan | End[WorkflowState]
 
 @dataclass
 class Ingest(WorkflowNode):
-    """Load the dataset. Stub; Sprint 2 calls ml_tools ``load_csv``."""
+    """Resolve and load the dataset (harness ``ingest``)."""
 
     name: ClassVar[str] = "ingest"
 
     async def run(self: Ingest, ctx: Ctx) -> Profile:
-        """Go to ``profile``."""
-        self.enter(ctx)
+        """Run the stage, then go to ``profile``."""
+        self.call_stage(ctx)
         return Profile()
 
 
 @dataclass
 class Profile(WorkflowNode):
-    """Profile the dataset. Stub; Sprint 2 calls ml_tools ``profile_dataset``."""
+    """Profile the dataset (harness ``profile``)."""
 
     name: ClassVar[str] = "profile"
 
     async def run(self: Profile, ctx: Ctx) -> FrameTask:
-        """Go to ``frame_task``."""
-        self.enter(ctx)
+        """Run the stage, then go to ``frame_task``."""
+        self.call_stage(ctx)
         return FrameTask()
 
 
 @dataclass
 class FrameTask(WorkflowNode):
-    """Decide target and task type. Stub; Sprint 2 calls ml_tools ``infer_task``."""
+    """Decide target and task type (harness ``frame_task``)."""
 
     name: ClassVar[str] = "frame_task"
 
     async def run(self: FrameTask, ctx: Ctx) -> AskUser | Plan:
-        """Go to ``ask_user`` when no target was given, otherwise to ``plan`` (FR-6.2)."""
-        self.enter(ctx)
-        if ctx.state.config.target is None:
-            return AskUser(question="Which column is the target?")
+        """Go to ``plan``, or to ``ask_user`` when the stage needs an answer (FR-6.2).
+
+        The stage raises ``NeedsInputError`` when the target is missing or the task
+        type is ambiguous. Its message becomes the question.
+        """
+        try:
+            self.call_stage(ctx)
+        except NeedsInputError as exc:
+            return AskUser(question=str(exc))
         return Plan()
 
 
@@ -166,12 +183,12 @@ class FrameTask(WorkflowNode):
 class AskUser(WorkflowNode):
     """Clarification point (FR-6.2).
 
-    ``run_workflow`` pauses before this node runs, so ``run`` only executes once a
-    run is resumed with an answer. Resume is not implemented yet.
+    ``run_workflow`` pauses before this node runs and saves it as the pending node,
+    question included. ``run`` only executes once a run is resumed with an answer,
+    which is not implemented yet.
 
     Attributes:
-        question: What to ask the user. Not persisted yet: the snapshot holds only
-            ``WorkflowState``, which has no field for it (planned for Sprint 2).
+        question: What to ask the user.
     """
 
     name: ClassVar[str] = "ask_user"
@@ -185,27 +202,25 @@ class AskUser(WorkflowNode):
 
 @dataclass
 class Plan(WorkflowNode):
-    """Produce an ExecutionPlan. Stub; Sprint 2 calls Area A ``generate_plan``."""
+    """Produce an ExecutionPlan (harness ``plan``, Area A's planner)."""
 
     name: ClassVar[str] = "plan"
 
     async def run(self: Plan, ctx: Ctx) -> ReviewPlan:
-        """Go to ``review_plan``."""
-        self.enter(ctx)
+        """Run the stage, then go to ``review_plan``."""
+        self.call_stage(ctx)
         return ReviewPlan()
 
 
 @dataclass
 class ReviewPlan(WorkflowNode):
-    """Plan gate. Routes only on the typed Decision, never on LLM text (NFR-003)."""
+    """Plan and pre-execution gates (harness ``review_plan``). Routes on the Decision."""
 
     name: ClassVar[str] = "review_plan"
 
     async def run(self: ReviewPlan, ctx: Ctx) -> PrepareAndSearch | Plan | End[WorkflowState]:
         """Accept goes to ``prepare_and_search``; revise replans (bounded); reject ends."""
-        self.enter(ctx)
-        decision = ctx.deps.plan_gate(ctx.state)
-        _emit(ctx, kind="review", payload={"gate": "plan", "decision": decision.value})
+        decision = self.call_gate(ctx)
         if decision is Decision.ACCEPT:
             return PrepareAndSearch()
         return _replan_or_reject(ctx, decision)
@@ -213,39 +228,37 @@ class ReviewPlan(WorkflowNode):
 
 @dataclass
 class PrepareAndSearch(WorkflowNode):
-    """Split, preprocess, and search models. Stub; Sprint 2 calls ml_tools."""
+    """Split, preprocess, and fit the plan's models (harness ``prepare_and_search``)."""
 
     name: ClassVar[str] = "prepare_and_search"
 
     async def run(self: PrepareAndSearch, ctx: Ctx) -> Evaluate:
-        """Go to ``evaluate``."""
-        self.enter(ctx)
+        """Run the stage, then go to ``evaluate``."""
+        self.call_stage(ctx)
         return Evaluate()
 
 
 @dataclass
 class Evaluate(WorkflowNode):
-    """Score the best model on the test set. Stub; Sprint 2 calls ml_tools ``evaluate``."""
+    """Score every fitted model on the test set (harness ``evaluate``)."""
 
     name: ClassVar[str] = "evaluate"
 
     async def run(self: Evaluate, ctx: Ctx) -> ReviewResult:
-        """Go to ``review_result``."""
-        self.enter(ctx)
+        """Run the stage, then go to ``review_result``."""
+        self.call_stage(ctx)
         return ReviewResult()
 
 
 @dataclass
 class ReviewResult(WorkflowNode):
-    """Outcome gate. Routes only on the typed Decision (NFR-003)."""
+    """Outcome gate (harness ``review_result``). Routes on the Decision (NFR-003)."""
 
     name: ClassVar[str] = "review_result"
 
     async def run(self: ReviewResult, ctx: Ctx) -> Persist | Plan | End[WorkflowState]:
         """Accept goes to ``persist``; revise replans (bounded); reject ends."""
-        self.enter(ctx)
-        decision = ctx.deps.result_gate(ctx.state)
-        _emit(ctx, kind="review", payload={"gate": "outcome", "decision": decision.value})
+        decision = self.call_gate(ctx)
         if decision is Decision.ACCEPT:
             return Persist()
         return _replan_or_reject(ctx, decision)
@@ -253,14 +266,15 @@ class ReviewResult(WorkflowNode):
 
 @dataclass
 class Persist(WorkflowNode):
-    """Mark the run completed. ``run_workflow`` saves the final snapshot."""
+    """Final answer gate and summary (harness ``persist``)."""
 
     name: ClassVar[str] = "persist"
 
     async def run(self: Persist, ctx: Ctx) -> End[WorkflowState]:
-        """End the run as completed."""
-        self.enter(ctx)
-        return _finish(ctx.state, RunOutcome.COMPLETED)
+        """End completed if the final answer gate accepts, otherwise rejected."""
+        decision = self.call_gate(ctx)
+        outcome = RunOutcome.COMPLETED if decision is Decision.ACCEPT else RunOutcome.REJECTED
+        return _finish(ctx.state, outcome)
 
 
 _NODES: tuple[type[WorkflowNode], ...] = (
@@ -275,6 +289,8 @@ _NODES: tuple[type[WorkflowNode], ...] = (
     ReviewResult,
     Persist,
 )
+
+NODE_REGISTRY: NodeRegistry[WorkflowNode] = NodeRegistry(_NODES)
 
 
 def build_graph() -> Graph:
@@ -301,13 +317,15 @@ def render_graph() -> str:
 async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
     """Run the graph from ``ingest`` until it ends or needs the user.
 
-    The run pauses before ``ask_user`` executes: it saves a snapshot, sets
-    ``current_stage`` to ``"ask_user"``, and returns with ``outcome`` still ``None``.
-    Otherwise it saves one final snapshot when the graph ends, so every terminal
-    outcome (completed or rejected) is on disk.
+    The run pauses before ``ask_user`` executes: it sets ``current_stage`` to
+    ``"ask_user"``, saves a snapshot with the ``AskUser`` node as pending (encoded with
+    ``NODE_REGISTRY``, so the question is on disk), and returns with ``outcome`` still
+    ``None``. Otherwise it saves one final snapshot when the graph ends. A stage error
+    propagates to the caller without a snapshot; the harness saves one.
 
     Args:
-        state: Fresh state for this run. Updated in place.
+        state: Fresh state for this run, the same object as ``deps.run.state``.
+            Updated in place.
         deps: Services for the nodes.
 
     Returns:
@@ -318,9 +336,10 @@ async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
         async for step in run:
             if isinstance(step, EndMarker):
                 continue
-            if any(isinstance(task.inputs, AskUser) for task in step):
+            paused = [task.inputs for task in step if isinstance(task.inputs, AskUser)]
+            if paused:
                 state.current_stage = AskUser.name
-                deps.store.save_snapshot(state)
+                deps.store.save_snapshot(state, pending=NODE_REGISTRY.encode_pending(paused))
                 return state
     deps.store.save_snapshot(state)
     return state
@@ -329,3 +348,19 @@ async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
 def run_workflow_sync(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
     """Run ``run_workflow`` from synchronous code such as the CLI harness."""
     return asyncio.run(run_workflow(state, deps))
+
+
+def pending_question(store: RunStore, run_id: str) -> str | None:
+    """Return the question a paused run is waiting on, from its latest snapshot.
+
+    Args:
+        store: The run store.
+        run_id: Id of the run.
+
+    Returns:
+        The ``AskUser`` node's question, or None if the run is not paused there.
+    """
+    for node in NODE_REGISTRY.decode_pending(store.load_pending(run_id)):
+        if isinstance(node, AskUser):
+            return node.question
+    return None
