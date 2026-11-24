@@ -6,7 +6,7 @@ Return one plan that matches the schema. Use the dataset facts you are given.
 Things to think about:
 - Pick a baseline that fits the task: DummyRegressor or DummyClassifier.
 - Pick 1 to 4 candidates that fit the task. LogisticRegression is classification
-  only. Ridge and Lasso are regression only. RandomForest and LightGBM work for both.
+  only. Ridge and Lasso are regression only. Only pick from the models you're given.
 - If the smallest class is a small share of rows, a model can score well by always
   guessing the big class. Stratify the split and the CV folds, and put an F1 metric
   first in scoring, because the first metric picks the winner.

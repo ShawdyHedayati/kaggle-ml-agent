@@ -122,6 +122,15 @@ def test_prompt_has_profile_facts_and_no_feedback_section_by_default(churn_profi
     assert "reviewer" not in prompt
 
 
+def test_prompt_lists_only_models_area_c_can_fit(churn_profile, house_profile, config):
+    """#41. One list for the prompt and the plan gate: Kyle's allow-list."""
+    churn = build_plan_prompt(churn_profile, config)
+    house = build_plan_prompt(house_profile, config)
+    assert "Models you can use: LogisticRegression, RandomForest" in churn
+    assert "Models you can use: Lasso, RandomForest, Ridge" in house
+    assert "LightGBM" not in churn + house
+
+
 def test_prompt_shortens_a_wide_column_list(churn_profile, config):
     wide = churn_profile.model_copy(
         update={"numeric_columns": [f"c{i}" for i in range(MAX_COLUMNS_SHOWN + 5)]}
