@@ -39,6 +39,7 @@ from kaggle_ml_agent.agents.models import (
     RunConfig,
     RunOutcome,
     SupervisorReview,
+    TaskType,
     WorkflowState,
 )
 from kaggle_ml_agent.agents.plan_generator import (
@@ -56,7 +57,12 @@ from kaggle_ml_agent.agents.supervisors import (
 )
 from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
 from kaggle_ml_agent.memory.repository import RunStore
-from kaggle_ml_agent.ml_tools.eda import coerce_numeric_columns, load_csv, profile_dataset
+from kaggle_ml_agent.ml_tools.eda import (
+    SKEW_WARNING,
+    coerce_numeric_columns,
+    load_csv,
+    profile_dataset,
+)
 from kaggle_ml_agent.ml_tools.framing import infer_task
 from kaggle_ml_agent.ml_tools.metrics import evaluate
 from kaggle_ml_agent.ml_tools.modeling import ESTIMATORS, search_and_fit
@@ -65,6 +71,7 @@ from kaggle_ml_agent.ml_tools.schemas import (
     DatasetProfile,
     EvaluationReport,
     PreprocessingConfig,
+    TargetTransform,
     TaskInference,
 )
 
@@ -326,10 +333,34 @@ def _review_plan(
     return plan_review.decision is Decision.ACCEPT and pre_review.decision is Decision.ACCEPT
 
 
+def _target_transform(profile: DatasetProfile, framing: TaskInference) -> TargetTransform:
+    """Fit on log1p(target) when a regression target is heavily right-skewed.
+
+    Prices and similar targets have a long tail that makes MAE and R2 swing between
+    CV folds (the outcome gate rejects that). The profile already recommends log1p
+    above `SKEW_WARNING`; this applies it. Metrics stay on the original scale.
+    """
+    target = profile.target
+    if framing.task_type is not TaskType.REGRESSION or target is None or target.skew is None:
+        return "none"
+    column = next((c for c in profile.columns if c.name == target.name), None)
+    # log1p is only defined above -1; search_and_fit would reject the run otherwise.
+    if column is None or column.min is None or column.min <= -1:
+        return "none"
+    return "log1p" if target.skew > SKEW_WARNING else "none"
+
+
 def _prepare_and_search(
-    run: _Run, df: pd.DataFrame, framing: TaskInference, plan: ExecutionPlan
+    run: _Run,
+    df: pd.DataFrame,
+    framing: TaskInference,
+    plan: ExecutionPlan,
+    target_transform: TargetTransform = "none",
 ) -> tuple[dict[str, Any], list[str]]:
     run.enter("prepare_and_search")
+    run.summary["target_transform"] = target_transform
+    if target_transform != "none":
+        run.emit("decision", {"target_transform": target_transform, "reason": "skewed target"})
     options = plan.preprocessing.model_dump(exclude={"scaling_reason"})
     preprocessor = build_preprocessor(
         framing.numeric_columns, framing.categorical_columns, PreprocessingConfig(**options)
@@ -366,6 +397,7 @@ def _prepare_and_search(
                 cv_folds=plan.cv.n_splits,
                 scoring=plan.cv.scoring,
                 max_combinations=plan.cv.max_param_combinations,
+                target_transform=target_transform,
             )
         except ValueError as exc:
             errors.append(f"{name}: {exc}")
@@ -563,7 +595,9 @@ def run(config: RunConfig, root: Path, run_id: str | None = None) -> RunResult:
             planner_input = profile_input_from(profile, framing)
             plan = _plan(current, planner_input, config)
             if _review_plan(current, plan, planner_input, path, config):
-                prepared, errors = _prepare_and_search(current, df, framing, plan)
+                prepared, errors = _prepare_and_search(
+                    current, df, framing, plan, _target_transform(profile, framing)
+                )
                 reports = _evaluate(current, prepared)
                 current.summary["results"] = _results_table(reports, plan.baseline)
                 outcome = _review_result(current, reports, plan, config, errors)
