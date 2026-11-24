@@ -104,7 +104,10 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
    the plan's seed and test size, then `search_and_fit` for the baseline and each
    candidate with the plan's folds, scoring and grid. A candidate Area C can't fit yet
    (for example LightGBM) is skipped with a warning and passed to the outcome gate as an
-   error.
+   error. A regression target with skew above `SKEW_WARNING` (1.0) and no value at or
+   below -1 is fit on `log1p(target)` (`target_transform="log1p"`); metrics stay on the
+   original scale. The choice is a `decision` event and `summary.json`'s
+   `target_transform`.
 7. `evaluate`: `evaluate` on the test set for every fitted model.
 8. `review_result`: outcome gate. Accept goes on, anything else ends `rejected`.
 9. `persist`: Area A's `offline_summary` writes the plain-language result, and the
@@ -117,14 +120,21 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 | -- | -- |
 | An existing `.csv` path | Used as is. Checked first, so a local file never goes to Kaggle. |
 | `owner/dataset` | Downloaded and unzipped to `<root>/datasets/owner/dataset/`. One CSV inside: used. Several: `needs_input`, listing them. |
-| `owner/dataset/file.csv` | Same download, then that CSV (by path inside the dataset or by file name). |
+| `owner/dataset/file.csv`, `owner/dataset/sub/file.csv` | Same download, then that CSV, by its path inside the dataset or by file name. The same name in two folders asks for the path (`needs_input`). |
 | `https://www.kaggle.com/datasets/owner/dataset` | Same as `owner/dataset`. |
 | A `.csv` path that doesn't exist | `input` failure; not sent to Kaggle. |
+| `.` or `..` as owner or dataset | Not a Kaggle ref; `input` failure. |
 
-A dataset already in `<root>/datasets/` is reused, not downloaded again. The Kaggle API
-reads the token from `~/.kaggle/kaggle.json` (or `KAGGLE_USERNAME` / `KAGGLE_KEY`). The
-token never goes into events, the manifest, or the report. Kaggle is imported only when
-a ref is used, because importing it fails without a token.
+A finished download gets a `.complete` marker and is reused, not downloaded again. A
+folder without the marker (an interrupted download) is deleted and downloaded again.
+
+Credentials: the Kaggle API finds them itself, from `kaggle auth login`,
+`~/.kaggle/access_token`, `KAGGLE_API_TOKEN`, the older `~/.kaggle/kaggle.json`, or
+`KAGGLE_USERNAME` / `KAGGLE_KEY`. The CLI loads a local `.env` first (without
+overriding variables that are already set), so those can live there too. The token
+never goes into events, the manifest, or the report. Kaggle is imported only when a ref
+is used. Kaggle 2.x exits the process when there are no credentials; the harness turns
+that into a `configuration` failure with a report, not a crash.
 
 ### Artifacts (FR-021)
 ```
@@ -228,6 +238,8 @@ scikit-learn datasets offline and prints one line each.
 - 2026-11-17: harness with a linear runner, input manifest, `summary.json` / `report.md`,
   exit codes and failure classes; `mise run demo` starts a new run each time;
   `mise run demo-datasets`; `persist` runs the final answer gate on Area A's offline summary
+- 2026-11-18: skewed regression targets are fit on `log1p` (uses Area C's
+  `target_transform`, PR #59)
 - 2026-11-17: `--dataset` takes Kaggle refs and URLs, downloaded once and cached; CSVs
   that aren't UTF-8 (Windows-1252, Latin-1) are read and the encoding is recorded; the
   report lists numbers read from text
@@ -235,3 +247,9 @@ scikit-learn datasets offline and prints one line each.
   `GraphDeps.run` carries the context to the graph (#46 prep)
 - 2026-11-21: the graph's nodes call the stages (#46); a graph pause reports the real
   question and the final snapshot keeps the pending `ask_user` node
+- 2026-11-18: review on #45: missing Kaggle credentials are a `configuration` failure
+  instead of exiting; `.env` is loaded; downloads are complete-or-redone; CSVs can be
+  picked by path; `.`/`..` refs rejected
+- 2026-11-23: review on #45: Kaggle URLs with `.` or `..` segments aren't refs, and
+  `resolve` never deletes a folder outside the dataset cache
+- 2026-11-23: `report.md` says when the target was fit on `log1p`

@@ -21,16 +21,21 @@ from .registry import register_tool
 from .schemas import CoercionReport, ColumnKind, ColumnProfile, DatasetProfile, TargetProfile
 
 # Numbers written as text: "$161,000", "963 hp", "2.5 sec", "70-85 hp",
-# "$20,000 - $25,000". Matched after lowercasing and removing commas and spaces.
-# A range becomes its midpoint; a trailing unit is kept so a column mixing units
-# ("3990 cc" and "100 kwh") isn't read as one quantity.
-_CURRENCY = "[$\u20ac\u00a3]?"
+# "$20,000 - $25,000", "-$500", "$1.2M". Matched after lowercasing and removing commas
+# and spaces. A range becomes its midpoint; a trailing unit is kept so a column mixing
+# units ("3990 cc" and "100 kwh") isn't read as one quantity.
+_CURRENCY = "[$\u20ac\u00a3]"
 _NUMBER = r"\d+(?:\.\d+)?|\.\d+"
 _NUMERIC_TEXT = re.compile(
-    rf"^{_CURRENCY}(?P<low>-?(?:{_NUMBER})){_CURRENCY}"
-    rf"(?:(?:-|\u2013|to){_CURRENCY}(?P<high>{_NUMBER}){_CURRENCY})?"
+    rf"^(?P<sign>-)?(?P<cur>{_CURRENCY})?(?P<low>-?(?:{_NUMBER})){_CURRENCY}?"
+    rf"(?:(?:-|\u2013|to)(?P<cur2>{_CURRENCY})?(?P<high>-?(?:{_NUMBER})){_CURRENCY}?)?"
     r"(?P<unit>[a-z/%\u00b0]*)$"
 )
+# Size suffixes on money: "$900k", "$1.2M", "$3B". Only with a currency sign, so
+# "1.2 m" (metres) stays a unit.
+_MULTIPLIERS = {"k": 1e3, "m": 1e6, "b": 1e9}
+# Two numbers separated only by a space ("12 34") are not one number.
+_SPACED_DIGITS = re.compile(r"\d\s+\d")
 # Share of non-missing values that must parse for a text column to count as numeric.
 NUMERIC_LIKE_FRACTION = 0.95
 # Text columns at least this unique are treated as row identifiers, not features.
@@ -82,14 +87,29 @@ class _ParsedText:
 
 
 def _split_numeric_text(text: str) -> tuple[float, str, bool] | None:
+    if _SPACED_DIGITS.search(text):
+        return None
     compact = re.sub(r"[,\s]", "", text.lower())
     match = _NUMERIC_TEXT.match(compact)
     if match is None:
         return None
-    low = float(match["low"])
-    if match["high"] is None:
-        return low, match["unit"], False
-    return (low + float(match["high"])) / 2, match["unit"], True
+    unit = match["unit"]
+    has_currency = re.search(_CURRENCY, compact) is not None
+    value = float(match["low"])
+    if match["sign"]:
+        value = -abs(value)
+    is_range = match["high"] is not None
+    if is_range:
+        high = float(match["high"])
+        # "2020-01" or "123-456" is a date or a code, not a range: a real range goes
+        # up, and carries a unit or currency sign ("70-85 hp", "$20,000 - $25,000").
+        if high < value or not (unit or has_currency):
+            return None
+        value = (value + high) / 2
+    if has_currency and unit in _MULTIPLIERS:
+        value *= _MULTIPLIERS[unit]
+        unit = ""
+    return value, unit, is_range
 
 
 def _parse_numeric_text(series: pd.Series) -> _ParsedText:
@@ -98,8 +118,8 @@ def _parse_numeric_text(series: pd.Series) -> _ParsedText:
     The column's unit is the most common one among values that parse (a bare number
     goes with any unit). Values with a different unit become NaN, so "100 kWh" in a
     column of "cc" values is a parse failure, not a small engine. Picking the unit
-    looks at the text format only, never at the numbers, so it learns nothing about
-    the values from the test rows.
+    uses only the unit labels, never the numbers, so it learns nothing about the
+    values from the test rows.
     """
     splits = [_split_numeric_text(v) if isinstance(v, str) else None for v in series]
     units = Counter(s[1] for s in splits if s is not None and s[1])
@@ -129,9 +149,9 @@ def coerce_numeric_columns(
     Handles currency and thousands separators (`$161,000`), units (`963 hp`,
     `2.5 sec`), and ranges, which become their midpoint (`70-85 hp` -> 77.5,
     `$20,000 - $25,000` -> 22500). Each column keeps one unit, its most common one;
-    values with another unit become missing. The values are read row by row and the
-    unit choice only looks at the text format, so it is safe to run before the
-    train/test split.
+    values with another unit become missing. Money can carry a size suffix (`$900k`,
+    `$1.2M`). The values are read row by row and the unit choice uses only the unit
+    labels, never the numbers, so it is safe to run before the train/test split.
 
     Args:
         df: Input data. Not modified.

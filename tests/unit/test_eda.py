@@ -175,3 +175,34 @@ def test_profile_flags_numbers_with_units_but_not_codes():
     profile = profile_dataset(df)
 
     assert profile.numeric_like_text_columns == ["hp"]
+
+
+def test_dates_and_codes_with_dashes_stay_text():
+    """#45 review: 2020-01 is a month, not a range."""
+    n = 30
+    df = pd.DataFrame(
+        {
+            "month": [f"20{20 + i % 5}-0{1 + i % 9}" for i in range(n)],
+            "part": [f"{100 + i}-{400 + i}" for i in range(n)],
+        }
+    )
+
+    profile = profile_dataset(df)
+
+    assert profile.numeric_like_text_columns == []
+
+
+def test_coerce_reads_money_suffixes_and_negatives():
+    df = pd.DataFrame({"price": ["$900k", "$1.2M", "$850k", "-$500", "$1,000"]})
+
+    out, [report] = coerce_numeric_columns(df, ["price"])
+
+    assert out["price"].tolist() == [900_000.0, 1_200_000.0, 850_000.0, -500.0, 1000.0]
+    assert report.n_failed == 0
+
+
+def test_numbers_separated_by_a_space_do_not_parse():
+    out, [report] = coerce_numeric_columns(pd.DataFrame({"x": ["12 34", "56"]}), ["x"])
+
+    assert out["x"].isna().tolist() == [True, False]
+    assert report.failed_examples == ["12 34"]

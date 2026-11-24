@@ -46,6 +46,7 @@ from kaggle_ml_agent.agents.models import (
     RunConfig,
     RunOutcome,
     SupervisorReview,
+    TaskType,
     WorkflowState,
 )
 from kaggle_ml_agent.agents.plan_generator import (
@@ -63,7 +64,12 @@ from kaggle_ml_agent.agents.supervisors import (
 from kaggle_ml_agent.agents.supervisors import review_plan as plan_gate
 from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
 from kaggle_ml_agent.memory.repository import RunStore
-from kaggle_ml_agent.ml_tools.eda import coerce_numeric_columns, load_csv, profile_dataset
+from kaggle_ml_agent.ml_tools.eda import (
+    SKEW_WARNING,
+    coerce_numeric_columns,
+    load_csv,
+    profile_dataset,
+)
 from kaggle_ml_agent.ml_tools.framing import infer_task
 from kaggle_ml_agent.ml_tools.metrics import evaluate as evaluate_model
 from kaggle_ml_agent.ml_tools.modeling import ESTIMATORS, search_and_fit
@@ -74,6 +80,7 @@ from kaggle_ml_agent.ml_tools.schemas import (
     EvaluationReport,
     FittedModel,
     PreprocessingConfig,
+    TargetTransform,
     TaskInference,
 )
 
@@ -437,10 +444,31 @@ def review_plan(ctx: RunContext) -> Decision:
     return _combined(plan_review.decision, pre_review.decision)
 
 
+def _target_transform(profile: DatasetProfile, framing: TaskInference) -> TargetTransform:
+    """Fit on log1p(target) when a regression target is heavily right-skewed.
+
+    Prices and similar targets have a long tail that makes MAE and R2 swing between
+    CV folds (the outcome gate rejects that). The profile already recommends log1p
+    above `SKEW_WARNING`; this applies it. Metrics stay on the original scale.
+    """
+    target = profile.target
+    if framing.task_type is not TaskType.REGRESSION or target is None or target.skew is None:
+        return "none"
+    column = next((c for c in profile.columns if c.name == target.name), None)
+    # log1p is only defined above -1; search_and_fit would reject the run otherwise.
+    if column is None or column.min is None or column.min <= -1:
+        return "none"
+    return "log1p" if target.skew > SKEW_WARNING else "none"
+
+
 def prepare_and_search(ctx: RunContext) -> None:
     """Split, build the preprocessor, and fit the baseline and each candidate (Area C)."""
     framing = _need(ctx.framing, "The framing")
     current = _need(ctx.plan, "The plan")
+    target_transform = _target_transform(_need(ctx.profile, "The profile"), framing)
+    ctx.summary["target_transform"] = target_transform
+    if target_transform != "none":
+        ctx.emit("decision", {"target_transform": target_transform, "reason": "skewed target"})
     options = current.preprocessing.model_dump(exclude={"scaling_reason"})
     preprocessor = build_preprocessor(
         framing.numeric_columns, framing.categorical_columns, PreprocessingConfig(**options)
@@ -476,6 +504,7 @@ def prepare_and_search(ctx: RunContext) -> None:
                 cv_folds=current.cv.n_splits,
                 scoring=current.cv.scoring,
                 max_combinations=current.cv.max_param_combinations,
+                target_transform=target_transform,
             )
         except ValueError as exc:
             errors.append(f"{name}: {exc}")
@@ -673,6 +702,14 @@ def render_report(summary: dict[str, Any]) -> str:
             "## Plan",
             f"- Baseline {plan['baseline']}, candidates {', '.join(plan['candidates'])}",
             f"- CV: {plan['cv']}, scoring {', '.join(plan['scoring'])}",
+            *(
+                [
+                    f"- Target: fit on log1p({summary['framing']['target']}) because it's "
+                    "right-skewed; metrics are on the original scale"
+                ]
+                if summary.get("target_transform") == "log1p"
+                else []
+            ),
             "",
         ]
     if results := summary.get("results"):

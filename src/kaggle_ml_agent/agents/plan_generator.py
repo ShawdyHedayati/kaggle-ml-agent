@@ -121,6 +121,24 @@ def is_imbalanced(profile: ProfileInput) -> bool:
     return fraction < IMBALANCE_THRESHOLD * 2 / n_classes
 
 
+def supported_candidates(task: TaskType) -> list[str]:
+    """The candidate estimators Area C can fit for a task, sorted (#41).
+
+    Read from Kyle's `ESTIMATORS` allow-list, so the prompt and the plan gate pick
+    up a new model on their own once he adds it. Baselines aren't included.
+
+    Args:
+        task: Regression or classification.
+
+    Returns:
+        Estimator names, for example `["Lasso", "RandomForest", "Ridge"]`.
+    """
+    # Imported here so loading the planner or the gates doesn't pull in sklearn.
+    from kaggle_ml_agent.ml_tools.modeling import ESTIMATORS
+
+    return sorted(name for name, t in ESTIMATORS if t is task and not name.startswith("Dummy"))
+
+
 def _candidates_for(task: TaskType) -> list[CandidateModel]:
     if task is TaskType.REGRESSION:
         linear = CandidateModel(
@@ -305,6 +323,8 @@ def build_plan_prompt(
         f"Categorical columns: {_columns(profile.categorical_columns)}",
         f"Missing values: {'yes' if profile.has_missing_values else 'no'}",
         f"Random seed: {config.seed}",
+        # #41. Only what Area C can fit, from the same list the plan gate checks.
+        f"Models you can use: {', '.join(supported_candidates(profile.task_type))}",
     ]
     # Class balance is what the Sprint 0 spike models got wrong, so spell it out.
     if profile.task_type is TaskType.CLASSIFICATION:
