@@ -32,6 +32,14 @@ from urllib.parse import urlparse
 # owner/dataset, optionally /path/to/file.csv inside it. Kaggle slugs are letters,
 # digits, - _ and . (but never just "." or "..", checked separately).
 _REF = re.compile(r"^(?P<owner>[\w.-]+)/(?P<slug>[\w.-]+)(?:/(?P<file>[^\\]+))?$")
+# One owner or slug on its own, for refs taken from a URL.
+_SLUG = re.compile(r"[\w.-]+")
+
+
+def _is_slug(part: str) -> bool:
+    """A Kaggle owner or dataset slug, never "." or ".." (they'd escape the cache)."""
+    return _SLUG.fullmatch(part) is not None and part not in {".", ".."}
+
 
 # Written after a download finishes. A folder without it is a partial download.
 COMPLETE_MARKER = ".complete"
@@ -127,9 +135,11 @@ def parse_kaggle_ref(dataset: str) -> KaggleRef | None:
         # /datasets/owner/dataset, sometimes followed by /data or /versions/3.
         if len(parts) < 3 or parts[0] != "datasets":
             return None
+        if not (_is_slug(parts[1]) and _is_slug(parts[2])):
+            return None
         return KaggleRef(owner=parts[1], slug=parts[2])
     match = _REF.match(text)
-    if match is None or {match["owner"], match["slug"]} & {".", ".."}:
+    if match is None or not (_is_slug(match["owner"]) and _is_slug(match["slug"])):
         return None
     return KaggleRef(owner=match["owner"], slug=match["slug"], file=match["file"])
 
@@ -233,6 +243,9 @@ def resolve(dataset: str, cache: Path, downloader: Downloader = kaggle_download)
             "If it's a local file, check the path.",
         )
     folder = cache / ref.owner / ref.slug
+    # The folder gets deleted below if it's incomplete, so it must be inside the cache.
+    if not folder.resolve().is_relative_to(cache.resolve()) or folder.resolve() == cache.resolve():
+        raise DatasetError("input", f"Dataset {dataset!r} doesn't name a Kaggle dataset.")
     downloaded = False
     if not (folder / COMPLETE_MARKER).exists():
         # Missing or interrupted: start clean so a partial download is never reused.

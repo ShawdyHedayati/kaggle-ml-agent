@@ -228,3 +228,5 @@ scikit-learn datasets offline and prints one line each.
 - 2026-11-18: review on #45: missing Kaggle credentials are a `configuration` failure
   instead of exiting; `.env` is loaded; downloads are complete-or-redone; CSVs can be
   picked by path; `.`/`..` refs rejected
+- 2026-11-23: review on #45: Kaggle URLs with `.` or `..` segments aren't refs, and
+  `resolve` never deletes a folder outside the dataset cache

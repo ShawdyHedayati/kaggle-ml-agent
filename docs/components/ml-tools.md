@@ -271,7 +271,8 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 - A range is read as its midpoint, which hides how wide it was.
 - These don't parse and count as failures: accounting negatives (`(500)`), ranges with
   no unit or currency sign (`-10 - -5`, `10-20`), space as a thousands separator
-  (`1 200`), and values with notes (`300 km/h (est.)`, `86 hp / 89 hp`).
+  (`1 200`), values with notes (`300 km/h (est.)`, `86 hp / 89 hp`), and money ranges
+  with size suffixes (`$1M - $2M`).
 - Datetime columns are profiled but always excluded from features.
 - Group-aware or time-aware leakage (FR-011) is not detected.
 - Identifier detection is a heuristic. A genuinely high-cardinality feature with
