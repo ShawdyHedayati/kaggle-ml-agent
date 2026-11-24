@@ -235,3 +235,4 @@ scikit-learn datasets offline and prints one line each.
   `resolve` never deletes a folder outside the dataset cache
 - 2026-11-18: skewed regression targets are fit on `log1p` (uses Area C's
   `target_transform`, PR #59)
+- 2026-11-23: `report.md` says when the target was fit on `log1p`

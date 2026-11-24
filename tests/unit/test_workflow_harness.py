@@ -303,6 +303,8 @@ def test_skewed_regression_target_is_fit_on_log1p(tmp_path):
         decisions = [s.event.payload for s in store.read("r1") if s.event.kind == "decision"]
     assert {"target_transform": "log1p", "reason": "skewed target"} in decisions
     assert result.status == "completed", result.summary
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "- Target: fit on log1p(price)" in report
 
 
 def test_unskewed_or_classification_target_is_left_alone(cars_csv, tmp_path):

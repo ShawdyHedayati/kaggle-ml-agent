@@ -573,6 +573,14 @@ def render_report(summary: dict[str, Any]) -> str:
             "## Plan",
             f"- Baseline {plan['baseline']}, candidates {', '.join(plan['candidates'])}",
             f"- CV: {plan['cv']}, scoring {', '.join(plan['scoring'])}",
+            *(
+                [
+                    f"- Target: fit on log1p({summary['framing']['target']}) because it's "
+                    "right-skewed; metrics are on the original scale"
+                ]
+                if summary.get("target_transform") == "log1p"
+                else []
+            ),
             "",
         ]
     if results := summary.get("results"):
