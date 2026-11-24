@@ -39,8 +39,8 @@ downloading data (Area E). It never executes LLM-generated code.
 | `register_tool` | `(name: str) -> Callable[[F], F]` | Decorator; raises `ValueError` on duplicate name |
 | `get_tool` | `(name: str) -> Callable[..., Any]` | Raises `KeyError` if unknown |
 | `list_tools` | `() -> list[str]` | Sorted registered names |
-| `load_csv` | `(path: str \| Path) -> pd.DataFrame` | Strips a UTF-8 BOM and spaces after delimiters. Raises `ValueError` on duplicate header names. |
-| `coerce_numeric_columns` | `(df, columns: list[str]) -> tuple[pd.DataFrame, list[CoercionReport]]` | Strips `$`, `,` and spaces, converts to float. Returns a copy. |
+| `load_csv` | `(path: str \| Path, encoding: str = "utf-8-sig") -> pd.DataFrame` | Strips a UTF-8 BOM and spaces after delimiters. Raises `ValueError` on duplicate header names, `UnicodeDecodeError` if the file isn't in `encoding`. |
+| `coerce_numeric_columns` | `(df, columns: list[str]) -> tuple[pd.DataFrame, list[CoercionReport]]` | Reads currency, thousands separators, units (`963 hp`) and ranges (`70-85 hp` as the midpoint) into floats, one unit per column. Returns a copy. |
 | `profile_dataset` | `(df, target: str \| None = None, max_categories: int = 20) -> DatasetProfile` | FR-003 schema checks + FR-004 EDA. |
 | `infer_task` | `(profile, task: TaskType \| None = None, max_classes: int = 20) -> TaskInference` | FR-005 framing with evidence. |
 | `build_preprocessor` | `(numeric_columns, categorical_columns, config: PreprocessingConfig \| None = None) -> ColumnTransformer` | Unfitted. FR-010. |
@@ -70,6 +70,7 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 | `DatasetProfile` | `n_rows`, `n_columns`, `columns`, `duplicate_column_names`, `n_duplicate_rows`, `constant_columns`, `identifier_columns`, `numeric_like_text_columns`, `target`, `numeric_columns`, `categorical_columns`, `excluded_columns` (name to reason), `has_missing_values`, `minority_class_fraction`, `n_classes`, `observations`, `recommendations` |
 | `ColumnProfile` | `kind` (numeric / categorical / datetime), missingness, `n_unique`, `is_constant`, `is_identifier_like`, `is_numeric_like_text`, `parse_failures`, numeric stats (mean, std, min, max, skew, IQR outlier count), `top_values` |
 | `TargetProfile` | `kind`, `n_missing`, `n_unique`, `is_integer_valued`, `is_numeric_like_text`, `skew`, `class_fractions`, `minority_class_fraction` |
+| `CoercionReport` | `column`, `n_converted`, `n_failed`, `failed_examples`, `unit` (the unit stripped, if any), `n_ranges` (values read as a range midpoint) |
 | `TaskInference` | `task_type`, `target_column`, `needs_confirmation`, `reason`, `evidence`, `numeric_columns`, `categorical_columns`, `excluded_columns` |
 | `PreprocessingConfig` | `numeric_imputation`, `categorical_imputation`, `categorical_encoding`, `unknown_category_handling`, `apply_scaling`, `scaling_method` (`standard` / `quantile`), `target_transform` (`none` / `log1p`). Same option names as Area A's `PreprocessingPlan` (minus `scaling_reason`); `scaling_method` and `target_transform` are new and not in the plan schema yet. |
 | `SplitSummary` | `target_column`, `task_type`, `feature_columns`, `n_train`, `n_test`, `n_dropped_missing_target`, `test_size`, `random_state`, `stratified`, `note` |
@@ -216,7 +217,20 @@ All raise `ValueError` with a message the user can act on (FR-003, FR-005).
 | Model and split disagree on task type | `evaluate` |
 
 Values that fail to parse in `coerce_numeric_columns` do not raise. They become
-missing and are counted in `CoercionReport.n_failed`.
+missing and are counted in `CoercionReport.n_failed`. That includes values with a
+different unit from the rest of the column (`100 kWh` in a column of `cc`): the
+column's unit is its most common one, and a bare number goes with any unit.
+
+Numbers written as text are matched after lowercasing and removing commas and spaces:
+an optional minus, an optional currency sign (`$`, `€`, `£`), a number, optionally a
+range (`-`, an en dash, or `to`) and a second number, then an optional unit made of
+letters, `/`, `%` or `°`. A column counts as numeric-like text when at least
+`NUMERIC_LIKE_FRACTION` of its values match this way. On top of that:
+- A range only counts when it goes up and has a unit or currency sign (`70-85 hp`,
+  `$20,000 - $25,000`). So `2020-01` and `123-456` are not ranges and stay text.
+- `k`, `m` and `b` after a currency amount are multipliers: `$900k` is 900000 and
+  `$1.2M` is 1200000. Without a currency sign they're units (`1.2 m` stays metres).
+- Two numbers separated only by a space (`12 34`) don't parse.
 
 `search_and_fit` uses `error_score="raise"`, so a fit that fails inside CV raises
 instead of being scored as NaN. Undefined metrics in `evaluate` never raise; they
@@ -288,6 +302,13 @@ from the split, so one `--seed` controls the whole run.
 All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 
 ## Known limitations
+- Number parsing assumes `,` is a thousands separator, so a European decimal comma
+  (`1,5 l`) reads as 15. Scientific notation in text (`1e5`) doesn't parse.
+- A range is read as its midpoint, which hides how wide it was.
+- These don't parse and count as failures: accounting negatives (`(500)`), ranges with
+  no unit or currency sign (`-10 - -5`, `10-20`), space as a thousands separator
+  (`1 200`), values with notes (`300 km/h (est.)`, `86 hp / 89 hp`), and money ranges
+  with size suffixes (`$1M - $2M`).
 - Datetime columns are profiled but always excluded from features.
 - Group-aware or time-aware leakage (FR-011) is not detected.
 - Identifier detection is a heuristic. A genuinely high-cardinality feature with
@@ -322,6 +343,13 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   matching Area A; added `DatasetProfile.n_classes`
 - 2026-11-17: categorical pipeline casts to object before imputing, so bool feature
   columns no longer crash `SimpleImputer` (PR #27 review)
+- 2026-11-17: `load_csv` takes an `encoding` (default unchanged), so the harness can read
+  Windows-1252 files from Kaggle (Area E, #44)
+- 2026-11-17: numbers stored as text can carry units and ranges (`963 hp`, `70-85 hp`,
+  `$20,000 - $25,000`); one unit per column, recorded in `CoercionReport` (Area E, #44)
+- 2026-11-18: review on #45: ranges need to go up and carry a unit or currency, so
+  dates and codes stay text; `$900k` / `$1.2M` are multipliers; spaced numbers and the
+  forms that don't parse are documented
 - 2026-11-17: `PreprocessingConfig.scaling_method` (`quantile` uses `QuantileScaler`)
   and `target_transform`; `search_and_fit(target_transform="log1p")` fits on
   `log1p(y)` with metrics on the original scale (#54)

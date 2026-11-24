@@ -32,7 +32,7 @@ mise run demo                   # offline run on the bundled fixture
 | `mise run demo-datasets` | Same pipeline on five datasets, one line each |
 | `mise run check` | Everything CI runs. Run before every PR. |
 
-CLI directly: `uv run agent_cli.py --dataset <path|kaggle-ref> --target price --provider ollama`
+CLI directly: `uv run agent_cli.py --dataset <path|owner/dataset> --target price`
 
 ## Layout
 

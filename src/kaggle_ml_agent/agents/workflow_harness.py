@@ -32,6 +32,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
+from kaggle_ml_agent import datasets
 from kaggle_ml_agent.agents.llm_models import ExecutionPlan
 from kaggle_ml_agent.agents.models import (
     Decision,
@@ -75,7 +76,12 @@ from kaggle_ml_agent.ml_tools.schemas import (
     TaskInference,
 )
 
+# Kaggle downloads go under the store root, reused across runs.
+DATASET_CACHE = "datasets"
 MANIFEST_FILE = "manifest.json"
+# Tried in order. Plenty of Kaggle CSVs were saved by Excel on Windows (cp1252), and
+# latin-1 accepts any byte, so it is the last resort.
+ENCODINGS = ("utf-8-sig", "cp1252", "latin-1")
 SUMMARY_FILE = "summary.json"
 REPORT_FILE = "report.md"
 
@@ -199,46 +205,60 @@ def build_manifest(path: Path, source: str) -> dict[str, Any]:
     }
 
 
-def resolve_dataset(dataset: str) -> Path:
-    """Turn `--dataset` into a local CSV path.
-
-    Args:
-        dataset: What the user passed.
-
-    Returns:
-        The local file.
-
-    Raises:
-        StageError: If the file doesn't exist or isn't a CSV.
-    """
-    path = Path(dataset)
-    if not path.exists():
-        raise StageError(
-            "input",
-            f"Dataset {dataset!r} is not a local file. Kaggle refs are not supported yet; "
-            "download the CSV and pass its path.",
-        )
-    if path.is_dir() or path.suffix.lower() != ".csv":
-        raise StageError("input", f"Dataset {dataset!r} must be a .csv file.")
-    return path
-
-
 def _write_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
 
 
-def _ingest(run: _Run, config: RunConfig) -> tuple[pd.DataFrame, Path]:
+def _read_csv(path: Path) -> tuple[pd.DataFrame, str]:
+    """Load the CSV with the first encoding in `ENCODINGS` that fits it."""
+    for encoding in ENCODINGS:
+        try:
+            return load_csv(path, encoding=encoding), encoding
+        except UnicodeDecodeError:
+            continue
+        except (ValueError, pd.errors.ParserError) as exc:
+            raise StageError("input", f"Could not read {path.name}: {exc}") from exc
+    raise StageError("input", f"Could not read {path.name}: unknown text encoding")
+
+
+def _ingest(
+    run: _Run, config: RunConfig, cache: Path, downloader: datasets.Downloader
+) -> tuple[pd.DataFrame, Path]:
     run.enter("ingest")
-    path = resolve_dataset(config.dataset)
-    manifest = build_manifest(path, config.dataset)
     try:
-        df = load_csv(path)
-    except (ValueError, UnicodeDecodeError, pd.errors.ParserError) as exc:
-        raise StageError("input", f"Could not read {path.name}: {exc}") from exc
+        resolved = datasets.resolve(config.dataset, cache, downloader)
+    except datasets.ChooseFileError as exc:
+        raise NeedsInputError(str(exc)) from exc
+    except datasets.DatasetError as exc:
+        kind: FailureClass = "configuration" if exc.kind == "configuration" else "input"
+        raise StageError(kind, str(exc)) from exc
+    path = resolved.path
+    if resolved.source == "kaggle":
+        run.emit(
+            "tool_call",
+            {
+                "tool": "kaggle_download",
+                "ref": resolved.kaggle_ref,
+                "downloaded": resolved.downloaded,
+                "file": path.name,
+            },
+        )
+    manifest = build_manifest(path, config.dataset)
+    manifest.update(
+        kind=resolved.source,
+        kaggle_ref=resolved.kaggle_ref,
+        dataset_files=list(resolved.files),
+    )
+    df, encoding = _read_csv(path)
+    if encoding != ENCODINGS[0]:
+        run.emit("warning", {"file": path.name, "encoding": encoding, "reason": "not UTF-8"})
+    manifest.update(encoding=encoding)
     manifest.update(n_rows=len(df), n_columns=df.shape[1], columns=[str(c) for c in df.columns])
     _write_json(run.run_dir / MANIFEST_FILE, manifest)
     run.emit("artifact", {"file": MANIFEST_FILE, "sha256": manifest["sha256"]})
-    run.summary["input"] = {k: manifest[k] for k in ("file_name", "sha256", "n_rows", "n_columns")}
+    run.summary["input"] = {
+        k: manifest[k] for k in ("file_name", "sha256", "n_rows", "n_columns", "kaggle_ref")
+    }
     return df, path
 
 
@@ -493,6 +513,16 @@ def _fmt(value: object) -> str:
     return f"{value:.4f}" if isinstance(value, float) else "n/a" if value is None else str(value)
 
 
+def _coercion_line(report: dict[str, Any]) -> str:
+    unit = f" in {report['unit']}" if report.get("unit") else ""
+    line = f"- `{report['column']}`{unit}: {report['n_converted']} values"
+    if report.get("n_ranges"):
+        line += f", {report['n_ranges']} of them ranges read as the midpoint"
+    if report["n_failed"]:
+        line += f"; {report['n_failed']} didn't parse (e.g. {report['failed_examples'][:3]})"
+    return line
+
+
 def render_report(summary: dict[str, Any]) -> str:
     """Write the summary as Markdown for people (FR-021).
 
@@ -514,6 +544,7 @@ def render_report(summary: dict[str, Any]) -> str:
         lines += [
             "## Input",
             f"- File: `{data['file_name']}` ({data['n_rows']} rows, {data['n_columns']} columns)",
+            *([f"- Kaggle: `{data['kaggle_ref']}`"] if data.get("kaggle_ref") else []),
             f"- SHA-256: `{data['sha256']}`",
             "",
         ]
@@ -528,6 +559,14 @@ def render_report(summary: dict[str, Any]) -> str:
         lines += [f"- {o}" for o in profile["observations"]]
         if profile["excluded_columns"]:
             lines += [f"- Excluded `{k}`: {v}" for k, v in profile["excluded_columns"].items()]
+        lines += [""]
+    if profile and profile["recommendations"]:
+        lines += ["## Recommendations from profiling"]
+        lines += [f"- {r}" for r in profile["recommendations"]]
+        lines += [""]
+    if coerced := summary.get("coerced_columns"):
+        lines += ["## Numbers read from text"]
+        lines += [_coercion_line(c) for c in coerced]
         lines += [""]
     if plan := summary.get("plan"):
         lines += [
@@ -567,13 +606,19 @@ def _open_store(root: Path, run_id: str | None) -> tuple[JsonlRunStore, str]:
     return store, store.create_run(run_id)
 
 
-def run(config: RunConfig, root: Path, run_id: str | None = None) -> RunResult:
+def run(
+    config: RunConfig,
+    root: Path,
+    run_id: str | None = None,
+    downloader: datasets.Downloader = datasets.kaggle_download,
+) -> RunResult:
     """Run the deterministic pipeline once, end to end, and write the artifacts.
 
     Args:
         config: The user's inputs.
         root: Run store root (`RunLocation.root` from the CLI).
         run_id: Run folder name, or None to let the store pick one.
+        downloader: Fetches Kaggle datasets. Injected so tests stay offline.
 
     Returns:
         The run's id, folder, status and summary.
@@ -589,7 +634,7 @@ def run(config: RunConfig, root: Path, run_id: str | None = None) -> RunResult:
         current.summary.update(run_id=run_id, seed=config.seed, provider=config.provider)
         status = "failed"
         try:
-            df, path = _ingest(current, config)
+            df, path = _ingest(current, config, root / DATASET_CACHE, downloader)
             df, profile = _profile(current, df, config.target)
             framing = _frame_task(current, profile, config)
             planner_input = profile_input_from(profile, framing)
