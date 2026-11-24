@@ -88,32 +88,33 @@ Spike results decide whether Sprint 1 goes as written.
 ### Sprint 1: Deterministic core (Oct 5 to Oct 18)
 Goal: pure-Python pipeline works end to end with no graph and no LLM.
 - [x] C: `profile_dataset`, `infer_task`, plus `ml_tools/schemas.py` (ADR 0003) (#26)
-- [ ] C: `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate` (in review, #27)
+- [x] C: `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate` (#27)
 - [x] D: `JsonlRunStore` append/read and snapshots (#17), `RunStore` protocol additions (#33)
 - [ ] D: SQLite run index (not started)
 - [x] B: node definitions + transitions table in docs, graph skeleton with stub nodes (#31)
 - [x] A: offline planner (`provider="none"`), plan schema, pre-execution gate (deterministic)
 - [x] E: `--state-file` aligned with the run store layout (#21)
-- [ ] E: CLI wiring to harness, Kaggle download, input manifest with SHA-256 (FR-002)
+- [x] E: CLI wiring to the harness, input manifest with SHA-256 (FR-002), linear runner (#42)
+- [ ] E: Kaggle download (in review, #45)
 
 ### Sprint 2: Orchestrator (Oct 19 to Nov 1)
 Goal: graph runs the full offline pipeline and writes JSONL + snapshot.
 **Milestone: car dataset cleaned and modeled with no manual steps (proposal Phase 2).**
-- [ ] B: all 9 nodes live, bounded retries, ask_user pause/resume
+- [ ] B: all 9 nodes live, bounded retries, ask_user pause/resume (#46)
 - [ ] D: snapshot save/load, resume from checkpoint (FR-019)
   (snapshots in #17 and node registry in #36 are merged; resume waits on B's `resume_workflow`)
 - [ ] C: min(precision, recall) @15% custom metric, feature importances
-- [ ] E: offline E2E integration test in CI
+- [x] E: offline E2E integration test in CI (`tests/integration/test_smoke.py`, #42)
 
 ### Sprint 3: LLM + self-critique (Nov 2 to Nov 15)
 Goal: live planner and 4 supervisors with bounded revision loop.
 **Milestone: demonstrate R² improvement across iterations (e.g. ~0.26 to ~0.79).**
-- [ ] A: pydantic-ai planner, 4 supervisors, exponential backoff
-  (live planner and backoff merged in #35; plan, pre-execution and outcome gates done;
-  final-answer gate not started)
+- [x] A: pydantic-ai planner, 4 supervisors, exponential backoff (#35, #39, #40)
+  (building a model from `--provider` is still open)
 - [ ] D: compaction at ~8k tokens without losing audit evidence
 - [ ] C: log-transform target, QuantileTransformer option
 - [ ] B + A: test proving LLM text cannot bypass a failed deterministic gate (NFR-003)
+  (A's side is tested in #35; B's routing on the real gates is #46)
 
 ### Sprint 4: Hardening (Nov 16 to Nov 29, Thanksgiving week is light)
 - [ ] ELI5 summary, artifact bundle with digests, failure classification (FR-021, FR-023)

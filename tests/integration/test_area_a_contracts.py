@@ -116,8 +116,8 @@ def test_plan_seed_matches_run_config():
 
 @pytest.mark.integration
 def test_gate_respects_the_configured_revision_budget():
-    """The budget is Isak's RunConfig.max_iterations, not a number I made up."""
-    config = RunConfig(dataset="churn.csv", max_iterations=1)
+    """The budget is Isak's RunConfig.max_iterations, counted in plan attempts like the graph."""
+    config = RunConfig(dataset="churn.csv", max_iterations=2)
     profile = _profile()
     plan = offline_plan(profile, config)
     plan.cv.strategy = "KFold"

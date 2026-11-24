@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from kaggle_ml_agent.agents.models import Decision
 from kaggle_ml_agent.agents.plan_generator import offline_plan
 from kaggle_ml_agent.agents.supervisors import review_plan, review_pre_execution
@@ -64,9 +66,10 @@ def test_plan_gate_catches_a_classification_model_on_regression(house_profile, c
 
 
 def test_plan_gate_allows_trees_on_both_tasks(churn_profile, house_profile, config):
+    # RandomForest, since LightGBM isn't one Area C can fit yet (#41).
     for profile in (churn_profile, house_profile):
         plan = offline_plan(profile, config)
-        plan.candidates[1].estimator = "LightGBM"
+        assert plan.candidates[1].estimator == "RandomForest"
         assert review_plan(plan, profile, config).decision is Decision.ACCEPT
 
 
@@ -110,6 +113,28 @@ def test_plan_gate_rejects_once_the_budget_is_spent(churn_profile, config):
     review = review_plan(plan, churn_profile, config, iteration=config.max_iterations)
     assert review.decision is Decision.REJECT
     assert any("budget" in e for e in review.evidence)
+
+
+def test_plan_gate_rejects_on_the_last_plan_attempt(churn_profile, config):
+    """max_iterations counts plan attempts, same as the graph, so the last one can't revise."""
+    plan = offline_plan(churn_profile, config)
+    plan.cv.strategy = "KFold"
+    second_to_last = review_plan(plan, churn_profile, config, config.max_iterations - 2)
+    last = review_plan(plan, churn_profile, config, config.max_iterations - 1)
+    assert second_to_last.decision is Decision.REVISE
+    assert last.decision is Decision.REJECT
+
+
+@pytest.mark.parametrize("profile_name", ["churn_profile", "house_profile"])
+def test_plan_gate_sends_back_a_model_area_c_cant_fit(profile_name, request, config):
+    """#41. LightGBM passes the schema but isn't in Kyle's allow-list yet."""
+    profile = request.getfixturevalue(profile_name)
+    plan = offline_plan(profile, config)
+    plan.candidates[-1].estimator = "LightGBM"
+    review = review_plan(plan, profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("can't fit LightGBM" in e for e in review.evidence)
+    assert any("RandomForest" in r for r in review.recommendations)
 
 
 def test_accepts_a_good_plan(churn_profile, churn_csv, config):
