@@ -2,7 +2,8 @@
 
 - Owner: Area E (Shawdy)
 - Status: Partially implemented. The CLI runs the whole offline pipeline through a linear
-  runner in the harness. Kaggle download, resume, and the graph runner are not implemented.
+  runner in the harness, from a local CSV or a Kaggle dataset. Resume and the graph runner
+  are not implemented.
 - Requirements: proposal section 4 (mandatory flags), FR-002, FR-018, FR-019, FR-021, FR-022, FR-023,
   NFR-008, NFR-014
 
@@ -36,6 +37,9 @@ It does not:
 | `RunResult` | dataclass: `run_id`, `run_dir`, `status`, `summary`, `.exit_code` | `status` is `completed`, `rejected`, `needs_input` or `failed`. |
 | `build_manifest` | `(path: Path, source: str) -> dict` | FR-002: file name, size, SHA-256. |
 | `render_report` | `(summary: dict) -> str` | `report.md` text. |
+| `datasets.resolve` | `(dataset: str, cache: Path, downloader=kaggle_download) -> ResolvedDataset` | `--dataset` to a local CSV, downloading from Kaggle if needed. |
+| `datasets.parse_kaggle_ref` | `(dataset: str) -> KaggleRef \| None` | `owner/dataset`, `owner/dataset/file.csv`, or a kaggle.com dataset URL. |
+| `datasets.kaggle_download` | `(ref: str, folder: Path) -> None` | Official Kaggle API, unzipped. |
 
 ## Inputs and outputs
 - Builds `RunConfig` (from `agents/models.py`) from the flags and passes it to the harness.
@@ -71,9 +75,13 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 `JsonlRunStore`. The CLI never writes a bare `WorkflowState` anywhere.
 
 ### Linear runner
-1. `ingest`: resolve `--dataset` to a local CSV, write `manifest.json` (SHA-256), load it.
-2. `profile`: `profile_dataset`. Numbers stored as text (`$161,000`) are converted with
-   `coerce_numeric_columns`, then profiled again.
+1. `ingest`: resolve `--dataset` to a local CSV (see below), load it trying UTF-8, then
+   Windows-1252, then Latin-1, and write `manifest.json` (SHA-256, encoding, and the
+   Kaggle ref when there is one). A non-UTF-8 file also gets a `warning` event.
+2. `profile`: `profile_dataset`. Numbers stored as text (`$161,000`, `963 hp`,
+   `70-85 hp`) are converted with `coerce_numeric_columns`, then profiled again. The
+   report lists each converted column with its unit, ranges, and anything that didn't
+   parse, plus profiling's recommendations (for example a log target).
 3. `frame_task`: `infer_task`. No `--target`, or an ambiguous target with no `--task`,
    stops the run with `needs_input` and says which flag to pass. A headless run can't
    ask, so the flag is the answer (FR-6.2).
@@ -96,6 +104,27 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
    `completed` and the summary goes at the top of `report.md`; anything else ends
    `rejected`.
 
+### `--dataset`
+| Value | What happens |
+| -- | -- |
+| An existing `.csv` path | Used as is. Checked first, so a local file never goes to Kaggle. |
+| `owner/dataset` | Downloaded and unzipped to `<root>/datasets/owner/dataset/`. One CSV inside: used. Several: `needs_input`, listing them. |
+| `owner/dataset/file.csv`, `owner/dataset/sub/file.csv` | Same download, then that CSV, by its path inside the dataset or by file name. The same name in two folders asks for the path (`needs_input`). |
+| `https://www.kaggle.com/datasets/owner/dataset` | Same as `owner/dataset`. |
+| A `.csv` path that doesn't exist | `input` failure; not sent to Kaggle. |
+| `.` or `..` as owner or dataset | Not a Kaggle ref; `input` failure. |
+
+A finished download gets a `.complete` marker and is reused, not downloaded again. A
+folder without the marker (an interrupted download) is deleted and downloaded again.
+
+Credentials: the Kaggle API finds them itself, from `kaggle auth login`,
+`~/.kaggle/access_token`, `KAGGLE_API_TOKEN`, the older `~/.kaggle/kaggle.json`, or
+`KAGGLE_USERNAME` / `KAGGLE_KEY`. The CLI loads a local `.env` first (without
+overriding variables that are already set), so those can live there too. The token
+never goes into events, the manifest, or the report. Kaggle is imported only when a ref
+is used. Kaggle 2.x exits the process when there are no credentials; the harness turns
+that into a `configuration` failure with a report, not a crash.
+
 ### Artifacts (FR-021)
 ```
 <root>/<run_id>/
@@ -117,8 +146,8 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 
 | `failure_class` | Meaning |
 | -- | -- |
-| `input` | The data or `--dataset` (missing file, unreadable CSV, unusable target) |
-| `configuration` | The flags (live provider not wired, run already exists) |
+| `input` | The data or `--dataset` (missing file, unreadable CSV, unknown Kaggle dataset, unusable target) |
+| `configuration` | The setup or flags (no Kaggle token, live provider not wired, run already exists) |
 | `model` | The baseline couldn't be fitted |
 | `internal` | Anything unexpected; a bug for us |
 
@@ -134,7 +163,7 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 ## Configuration
 | Flag | Default | Notes |
 | -- | -- | -- |
-| `--dataset` | required | Local CSV for now; Kaggle refs and URLs are not supported yet |
+| `--dataset` | required | Local CSV, Kaggle ref, or Kaggle dataset URL (see above) |
 | `--state-file` | omitted (new run under `artifacts/`) | `<root>/<run_id>/scratchpad.json` |
 | `--provider` | `none` | `none`, `ollama`, `gemini`, `anthropic`, `litellm`. Only `none` runs from the CLI so far. |
 | `--max-iterations` | `3` | Self-critique loop cap (the linear runner doesn't loop yet) |
@@ -161,6 +190,12 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 - input, configuration and unexpected errors each give the right `failure_class`
 - two runs on the same input give the same results
 
+`tests/unit/test_datasets.py` proves (with a fake downloader, no network): ref and URL
+parsing, local files win and missing `.csv` paths never reach Kaggle, a download is
+reused from the cache, several CSVs ask the user to pick, picking by name or subfolder,
+and each download error keeps its failure class. `test_workflow_harness.py` runs a Kaggle
+ref end to end with the fake downloader.
+
 `tests/integration/test_smoke.py` runs the CLI end to end on the fixture (NFR-008).
 
 `mise run demo-datasets` (`scripts/demo_datasets.py`) runs the car fixture and four
@@ -170,7 +205,11 @@ scikit-learn datasets offline and prints one line each.
 - Linear runner, not the graph. Switching to `run_workflow` waits on the graph's nodes
   calling the real tools (Area B).
 - No resume: an existing run is refused rather than resumed.
-- Kaggle refs and URLs in `--dataset` are not supported yet.
+- Kaggle competitions (`kaggle.com/competitions/...`) aren't supported, only datasets.
+- The cache doesn't notice a newer version of a Kaggle dataset; delete
+  `<root>/datasets/owner/dataset/` to download again.
+- No size limit on downloads yet, so check a dataset's size on Kaggle before using it.
+- The real Kaggle download is not tested in CI, because CI has no token or network.
 - Live providers aren't wired: `--provider` other than `none` fails as a configuration
   error.
 - No revise loop: the offline planner can't change its plan, so a revise ends the run.
@@ -186,6 +225,14 @@ scikit-learn datasets offline and prints one line each.
 - 2026-11-17: harness with a linear runner, input manifest, `summary.json` / `report.md`,
   exit codes and failure classes; `mise run demo` starts a new run each time;
   `mise run demo-datasets`; `persist` runs the final answer gate on Area A's offline summary
+- 2026-11-17: `--dataset` takes Kaggle refs and URLs, downloaded once and cached; CSVs
+  that aren't UTF-8 (Windows-1252, Latin-1) are read and the encoding is recorded; the
+  report lists numbers read from text
+- 2026-11-18: review on #45: missing Kaggle credentials are a `configuration` failure
+  instead of exiting; `.env` is loaded; downloads are complete-or-redone; CSVs can be
+  picked by path; `.`/`..` refs rejected
+- 2026-11-23: review on #45: Kaggle URLs with `.` or `..` segments aren't refs, and
+  `resolve` never deletes a folder outside the dataset cache
 - 2026-11-18: skewed regression targets are fit on `log1p` (uses Area C's
   `target_transform`, PR #59)
 - 2026-11-23: `report.md` says when the target was fit on `log1p`

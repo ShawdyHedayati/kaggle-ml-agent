@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import csv
 import math
+import re
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
@@ -18,8 +20,22 @@ import pandas as pd
 from .registry import register_tool
 from .schemas import CoercionReport, ColumnKind, ColumnProfile, DatasetProfile, TargetProfile
 
-# Characters stripped before trying to read text as a number ("$161,000" -> 161000).
-_NUMERIC_TEXT_JUNK = r"[$,\s]"
+# Numbers written as text: "$161,000", "963 hp", "2.5 sec", "70-85 hp",
+# "$20,000 - $25,000", "-$500", "$1.2M". Matched after lowercasing and removing commas
+# and spaces. A range becomes its midpoint; a trailing unit is kept so a column mixing
+# units ("3990 cc" and "100 kwh") isn't read as one quantity.
+_CURRENCY = "[$\u20ac\u00a3]"
+_NUMBER = r"\d+(?:\.\d+)?|\.\d+"
+_NUMERIC_TEXT = re.compile(
+    rf"^(?P<sign>-)?(?P<cur>{_CURRENCY})?(?P<low>-?(?:{_NUMBER})){_CURRENCY}?"
+    rf"(?:(?:-|\u2013|to)(?P<cur2>{_CURRENCY})?(?P<high>-?(?:{_NUMBER})){_CURRENCY}?)?"
+    r"(?P<unit>[a-z/%\u00b0]*)$"
+)
+# Size suffixes on money: "$900k", "$1.2M", "$3B". Only with a currency sign, so
+# "1.2 m" (metres) stays a unit.
+_MULTIPLIERS = {"k": 1e3, "m": 1e6, "b": 1e9}
+# Two numbers separated only by a space ("12 34") are not one number.
+_SPACED_DIGITS = re.compile(r"\d\s+\d")
 # Share of non-missing values that must parse for a text column to count as numeric.
 NUMERIC_LIKE_FRACTION = 0.95
 # Text columns at least this unique are treated as row identifiers, not features.
@@ -34,7 +50,7 @@ IMBALANCE_THRESHOLD = 0.2
 
 
 @register_tool("load_csv")
-def load_csv(path: str | Path) -> pd.DataFrame:
+def load_csv(path: str | Path, encoding: str = "utf-8-sig") -> pd.DataFrame:
     """Read a CSV file the way every later tool expects.
 
     Strips a UTF-8 byte order mark (Excel adds one, and it would otherwise end up in
@@ -42,37 +58,100 @@ def load_csv(path: str | Path) -> pd.DataFrame:
 
     Args:
         path: Local CSV path.
+        encoding: Text encoding. The default reads UTF-8 with or without a BOM; files
+            saved by older Excel on Windows are often `cp1252` instead.
 
     Returns:
         The loaded DataFrame.
 
     Raises:
+        UnicodeDecodeError: If the file isn't in `encoding`.
         ValueError: If the header repeats a column name. pandas would silently
             rename the copy to `name.1`, which hides the problem (FR-003).
     """
-    with open(path, encoding="utf-8-sig", newline="") as handle:
+    with open(path, encoding=encoding, newline="") as handle:
         header = next(csv.reader(handle, skipinitialspace=True), [])
     duplicates = sorted(name for name, count in Counter(header).items() if count > 1)
     if duplicates:
         raise ValueError(
             f"Duplicate column names in {path}: {duplicates}. Rename them so each is unique."
         )
-    return pd.read_csv(path, encoding="utf-8-sig", skipinitialspace=True)
+    return pd.read_csv(path, encoding=encoding, skipinitialspace=True)
 
 
-def _parse_numeric_text(series: pd.Series) -> pd.Series:
-    cleaned = series.astype("string").str.replace(_NUMERIC_TEXT_JUNK, "", regex=True)
-    return pd.to_numeric(cleaned, errors="coerce")
+@dataclass(frozen=True)
+class _ParsedText:
+    values: pd.Series  # floats, NaN where a value didn't parse or had another unit
+    unit: str | None  # the unit kept, "" for bare numbers, None if nothing parsed
+    n_ranges: int  # how many values were ranges, read as their midpoint
+
+
+def _split_numeric_text(text: str) -> tuple[float, str, bool] | None:
+    if _SPACED_DIGITS.search(text):
+        return None
+    compact = re.sub(r"[,\s]", "", text.lower())
+    match = _NUMERIC_TEXT.match(compact)
+    if match is None:
+        return None
+    unit = match["unit"]
+    has_currency = re.search(_CURRENCY, compact) is not None
+    value = float(match["low"])
+    if match["sign"]:
+        value = -abs(value)
+    is_range = match["high"] is not None
+    if is_range:
+        high = float(match["high"])
+        # "2020-01" or "123-456" is a date or a code, not a range: a real range goes
+        # up, and carries a unit or currency sign ("70-85 hp", "$20,000 - $25,000").
+        if high < value or not (unit or has_currency):
+            return None
+        value = (value + high) / 2
+    if has_currency and unit in _MULTIPLIERS:
+        value *= _MULTIPLIERS[unit]
+        unit = ""
+    return value, unit, is_range
+
+
+def _parse_numeric_text(series: pd.Series) -> _ParsedText:
+    """Read numbers stored as text, with currency, units, and ranges.
+
+    The column's unit is the most common one among values that parse (a bare number
+    goes with any unit). Values with a different unit become NaN, so "100 kWh" in a
+    column of "cc" values is a parse failure, not a small engine. Picking the unit
+    uses only the unit labels, never the numbers, so it learns nothing about the
+    values from the test rows.
+    """
+    splits = [_split_numeric_text(v) if isinstance(v, str) else None for v in series]
+    units = Counter(s[1] for s in splits if s is not None and s[1])
+    unit = units.most_common(1)[0][0] if units else ("" if any(splits) else None)
+    values = []
+    n_ranges = 0
+    for split in splits:
+        if split is None or split[1] not in ("", unit):
+            values.append(math.nan)
+            continue
+        values.append(split[0])
+        n_ranges += split[2]
+    # Values that are already numbers (a mixed object column) pass straight through.
+    parsed = pd.Series(values, index=series.index, dtype="float64")
+    already = pd.to_numeric(
+        series.where(~series.map(lambda v: isinstance(v, str))), errors="coerce"
+    )
+    return _ParsedText(values=parsed.fillna(already), unit=unit, n_ranges=n_ranges)
 
 
 @register_tool("coerce_numeric_columns")
 def coerce_numeric_columns(
     df: pd.DataFrame, columns: list[str]
 ) -> tuple[pd.DataFrame, list[CoercionReport]]:
-    """Convert numbers stored as text (for example `$161000`) to floats.
+    """Convert numbers stored as text to floats.
 
-    This is row by row and learns nothing from the data, so it is safe to run before
-    the train/test split.
+    Handles currency and thousands separators (`$161,000`), units (`963 hp`,
+    `2.5 sec`), and ranges, which become their midpoint (`70-85 hp` -> 77.5,
+    `$20,000 - $25,000` -> 22500). Each column keeps one unit, its most common one;
+    values with another unit become missing. Money can carry a size suffix (`$900k`,
+    `$1.2M`). The values are read row by row and the unit choice uses only the unit
+    labels, never the numbers, so it is safe to run before the train/test split.
 
     Args:
         df: Input data. Not modified.
@@ -92,7 +171,8 @@ def coerce_numeric_columns(
     reports = []
     for column in columns:
         original = df[column]
-        parsed = _parse_numeric_text(original)
+        result = _parse_numeric_text(original)
+        parsed = result.values
         failed = original.notna() & parsed.isna()
         out[column] = parsed.astype("float64")
         reports.append(
@@ -101,6 +181,8 @@ def coerce_numeric_columns(
                 n_converted=int((original.notna() & parsed.notna()).sum()),
                 n_failed=int(failed.sum()),
                 failed_examples=[str(v) for v in original[failed].unique()[:5]],
+                unit=result.unit or None,
+                n_ranges=result.n_ranges,
             )
         )
     return out, reports
@@ -160,7 +242,7 @@ def _profile_column(series: pd.Series, name: str, n_rows: int) -> ColumnProfile:
     elif kind == "categorical":
         profile.top_values = {str(k): int(v) for k, v in present.value_counts().head(5).items()}
         if len(present) and not pd.api.types.is_bool_dtype(series):
-            parsed = _parse_numeric_text(present)
+            parsed = _parse_numeric_text(present).values
             if parsed.notna().mean() >= NUMERIC_LIKE_FRACTION:
                 profile.is_numeric_like_text = True
                 profile.parse_failures = int(parsed.isna().sum())
