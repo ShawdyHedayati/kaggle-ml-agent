@@ -1,7 +1,12 @@
+import json
 from pathlib import Path
 
 import pytest
+from google.genai.models import AsyncModels
+from google.genai.types import Candidate, Content, FinishReason, GenerateContentResponse, Part
 
+from kaggle_ml_agent.agents.models import RunConfig, TaskType
+from kaggle_ml_agent.agents.plan_generator import ProfileInput, offline_plan
 from kaggle_ml_agent.cli import (
     DEFAULT_ROOT,
     SNAPSHOT_FILE,
@@ -32,6 +37,70 @@ def test_main_runs_offline(cars_csv, tmp_path, capsys):
     assert "run demo: completed" in out
     assert "Ridge" in out
     assert (tmp_path / "demo" / "report.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("runner", "configured_model", "expected_model"),
+    [
+        ("linear", "", "gemini-flash-latest"),
+        ("graph", "gemini-test-pinned", "gemini-test-pinned"),
+    ],
+)
+def test_main_runs_gemini_offline_with_mocked_response(
+    cars_csv, tmp_path, monkeypatch, runner, configured_model, expected_model
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", configured_model)
+    profile = ProfileInput(
+        target_column="price",
+        task_type=TaskType.REGRESSION,
+        numeric_columns=[],
+        categorical_columns=[],
+        n_rows=60,
+    )
+    proposal = offline_plan(profile, RunConfig(dataset=str(cars_csv)))
+    proposal.cv.scoring = ["r2"]
+    invalid = proposal.model_copy(update={"baseline": "DummyClassifier"})
+    replies = [invalid, proposal] if runner == "graph" else [proposal]
+    prompts = []
+
+    async def generate_content(self, *, model, contents, config):
+        assert model == expected_model
+        prompts.append(contents[-1].parts[0].text)
+        reply = replies.pop(0)
+        return GenerateContentResponse(
+            candidates=[
+                Candidate(
+                    content=Content(role="model", parts=[Part(text=reply.model_dump_json())]),
+                    finish_reason=FinishReason.STOP,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(AsyncModels, "generate_content", generate_content)
+    state_file = tmp_path / "gemini" / SNAPSHOT_FILE
+    args = ["--dataset", str(cars_csv), "--target", "price", "--state-file", str(state_file)]
+
+    assert main([*args, "--provider", "gemini", "--runner", runner]) == 0
+    assert not replies
+    assert "Target column: price" in prompts[0]
+    if runner == "graph":
+        assert "DummyClassifier" in prompts[1]
+        assert "Round 1" in prompts[1]
+    summary = json.loads(state_file.with_name("summary.json").read_text(encoding="utf-8"))
+    assert summary["provider"] == "gemini"
+    assert summary["planner_model"] == expected_model
+    assert summary["plan"]["scoring"][0] == "neg_mean_absolute_error"
+
+
+def test_main_reports_missing_gemini_key(cars_csv, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    state_file = tmp_path / "no-key" / SNAPSHOT_FILE
+    args = ["--dataset", str(cars_csv), "--target", "price", "--state-file", str(state_file)]
+    assert main([*args, "--provider", "gemini"]) == 4
+    assert "Set GEMINI_API_KEY" in capsys.readouterr().out
+    summary = json.loads(state_file.with_name("summary.json").read_text(encoding="utf-8"))
+    assert summary["failure_class"] == "configuration"
 
 
 def test_main_exit_code_when_target_missing(cars_csv, tmp_path, capsys):

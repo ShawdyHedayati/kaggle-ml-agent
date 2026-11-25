@@ -28,8 +28,10 @@ folder ends up with:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -37,6 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pandas as pd
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
 
 from kaggle_ml_agent import datasets
 from kaggle_ml_agent.agents.llm_models import ExecutionPlan
@@ -51,8 +54,10 @@ from kaggle_ml_agent.agents.models import (
 )
 from kaggle_ml_agent.agents.plan_generator import (
     ProfileInput,
+    agenerate_plan,
     generate_plan,
     profile_input_from,
+    scoring_for,
 )
 from kaggle_ml_agent.agents.supervisors import (
     EvaluationInput,
@@ -401,19 +406,56 @@ def frame_task(ctx: RunContext) -> None:
     ctx.framing = framing
 
 
+async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise StageError("configuration", "Set GEMINI_API_KEY in .env to use --provider gemini.")
+    model_name = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-latest"
+    try:
+        async with GoogleProvider(api_key=api_key) as provider:
+            proposal = await agenerate_plan(
+                profile,
+                ctx.config,
+                feedback=ctx.state.validation_critique_log,
+                model=GoogleModel(model_name, provider=provider),
+            )
+    except ModelHTTPError as exc:
+        status = exc.status_code
+        if status in (401, 403, 404):
+            raise StageError(
+                "configuration",
+                f"Gemini returned HTTP {status}. Check GEMINI_API_KEY and GEMINI_MODEL.",
+            ) from exc
+        raise StageError("model", f"Gemini planning failed with HTTP {status}.") from exc
+    except ModelAPIError as exc:
+        raise StageError(
+            "model", "Could not complete a request to Gemini. Check your connection."
+        ) from exc
+    except UnexpectedModelBehavior as exc:
+        raise StageError("model", "Gemini did not return a valid execution plan.") from exc
+    ctx.summary["planner_model"] = model_name
+    proposal.cv.scoring = scoring_for(profile)
+    return proposal
+
+
 def plan(ctx: RunContext) -> None:
-    """Build the planner input and the plan (Area A, offline with `--provider none`)."""
+    """Build a typed plan from the profile using the selected planner."""
     config = ctx.config
     planner_input = profile_input_from(
         _need(ctx.profile, "The profile"), _need(ctx.framing, "The framing")
     )
-    try:
+    if config.provider == "gemini":
+        result = asyncio.run(_gemini_plan(ctx, planner_input))
+    elif config.provider == "none":
         result = generate_plan(planner_input, config)
-    except NotImplementedError as exc:
+    else:
         raise StageError(
             "configuration",
-            f"--provider {config.provider} can't run from the CLI yet. Use --provider none.",
-        ) from exc
+            f"--provider {config.provider} is unavailable. Use --provider none or gemini.",
+        )
     ctx.emit("tool_call", {"tool": "generate_plan", "plan": result.model_dump(mode="json")})
     ctx.summary["plan"] = {
         "baseline": result.baseline,
@@ -616,8 +658,7 @@ def _run_linear(ctx: RunContext) -> RunOutcome:
     for name, stage in STAGES:
         ctx.enter(name)
         decision = stage(ctx)
-        # The offline planner returns the same plan every time, so a revise can't be
-        # fixed by planning again. The run ends with the gate's evidence instead.
+        # The linear runner makes one pass. The graph handles bounded replanning.
         if decision is not None and decision is not Decision.ACCEPT:
             return RunOutcome.REJECTED
     return RunOutcome.COMPLETED
@@ -753,7 +794,7 @@ def run(
     downloader: datasets.Downloader = datasets.kaggle_download,
     runner: Runner = "linear",
 ) -> RunResult:
-    """Run the deterministic pipeline once, end to end, and write the artifacts.
+    """Run the pipeline once, end to end, and write the artifacts.
 
     Args:
         config: The user's inputs.

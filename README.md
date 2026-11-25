@@ -34,6 +34,27 @@ mise run demo                   # offline run on the bundled fixture
 
 CLI directly: `uv run agent_cli.py --dataset <path|owner/dataset> --target price`
 
+## Run with Gemini
+
+Put your [Gemini API key](https://ai.google.dev/gemini-api/docs/api-key) in the
+repo's gitignored `.env` as `GEMINI_API_KEY`, then run this from the repo root.
+
+```console
+uv run python agent_cli.py --dataset tests/fixtures/cars_small.csv --target price --provider gemini
+```
+
+Gemini runs through Google's hosted API. It receives the dataset profile facts
+used for planning, including column names. Training, evaluation, and the four
+supervisor gates run locally.
+
+The default, `gemini-flash-latest`, follows new Flash releases as Google updates
+the alias. To keep the model fixed across runs, set `GEMINI_MODEL` in `.env` to
+a specific model ID that supports structured output and is available to your
+project. See [Google's Gemini model versions](https://ai.google.dev/gemini-api/docs/models#model-versions).
+
+Add `--runner graph` to enable bounded replanning when a gate asks for a revision.
+Use `mise run demo` for an offline run.
+
 ## Layout
 
 ```

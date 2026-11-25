@@ -96,10 +96,12 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 3. `frame_task`: `infer_task`. No `--target`, or an ambiguous target with no `--task`,
    stops the run with `needs_input` and says which flag to pass. A headless run can't
    ask, so the flag is the answer (FR-6.2).
-4. `plan`: Area A's `generate_plan` (offline with `--provider none`).
-5. `review_plan`: plan gate, then pre-execution gate. The offline planner returns the
-   same plan every time, so anything but accept ends the run `rejected` with the gate's
-   evidence instead of looping.
+4. `plan`: Area A's deterministic planner (`--provider none`) or live Gemini planner
+   (`--provider gemini`). A successful Gemini call records `planner_model` in
+   `summary.json`.
+5. `review_plan`: plan gate, then pre-execution gate. In the linear runner, a non-accept
+   decision ends the run as `rejected`. The graph runner can send a revision back to
+   the planner with the accumulated gate feedback.
 6. `prepare_and_search`: `build_preprocessor` with the plan's options, `split_data` with
    the plan's seed and test size, then `search_and_fit` for the baseline and each
    candidate with the plan's folds, scoring and grid. A candidate Area C can't fit yet
@@ -158,8 +160,8 @@ that into a `configuration` failure with a report, not a crash.
 | `failure_class` | Meaning |
 | -- | -- |
 | `input` | The data or `--dataset` (missing file, unreadable CSV, unknown Kaggle dataset, unusable target) |
-| `configuration` | The setup or flags (no Kaggle token, live provider not wired, run already exists) |
-| `model` | The baseline couldn't be fitted |
+| `configuration` | The setup or flags (missing credentials, unavailable Gemini model, unsupported provider, run already exists) |
+| `model` | Gemini could not return a valid plan, or the baseline couldn't be fitted |
 | `internal` | Anything unexpected; a bug for us |
 
 ## Failure modes
@@ -176,12 +178,18 @@ that into a `configuration` failure with a report, not a crash.
 | -- | -- | -- |
 | `--dataset` | required | Local CSV, Kaggle ref, or Kaggle dataset URL (see above) |
 | `--state-file` | omitted (new run under `artifacts/`) | `<root>/<run_id>/scratchpad.json` |
-| `--provider` | `none` | `none`, `ollama`, `gemini`, `anthropic`, `litellm`. Only `none` runs from the CLI so far. |
+| `--provider` | `none` | `none` runs offline; `gemini` uses the hosted Gemini API. |
 | `--max-iterations` | `3` | Self-critique loop cap (the linear runner doesn't loop yet) |
 | `--target` | none | FR-022 override |
 | `--task` | none | `regression` or `classification` |
 | `--seed` | `42` | NFR-004 |
 | `--runner` | `linear` | `linear` or `graph` (see Purpose) |
+
+Set `GEMINI_API_KEY` for `--provider gemini`. Leave `GEMINI_MODEL` blank to follow
+Google's `gemini-flash-latest` alias or set a specific model ID to pin the version.
+The CLI loads `.env` from the working directory or a parent, and existing
+environment variables take precedence. The CLI flag selects the provider.
+See the [Gemini quickstart](../../README.md#run-with-gemini) for an example.
 
 ## Tests
 `tests/unit/test_cli.py` proves:
@@ -190,6 +198,8 @@ that into a `configuration` failure with a report, not a crash.
 - malformed `--state-file` values are usage errors (exit 2)
 - `main` runs offline on the fixture, returns 3 when `--target` is missing, and refuses
   to reuse an existing run
+- both runners complete with a mocked Gemini response, the graph sends gate feedback
+  on a revision, and a missing Gemini key gives a configuration error
 
 `tests/unit/test_workflow_harness.py` proves:
 - the fixture completes, visits every stage in `NODE_ORDER` order, and writes every
@@ -223,9 +233,7 @@ scikit-learn datasets offline and prints one line each.
   `<root>/datasets/owner/dataset/` to download again.
 - No size limit on downloads yet, so check a dataset's size on Kaggle before using it.
 - The real Kaggle download is not tested in CI, because CI has no token or network.
-- Live providers aren't wired: `--provider` other than `none` fails as a configuration
-  error.
-- No revise loop: the offline planner can't change its plan, so a revise ends the run.
+- The CLI returns a configuration error for `ollama`, `anthropic`, and `litellm`.
 - `RunConfig.state_file` in `agents/models.py` still defaults to the old
   `artifacts/scratchpad.json` and is not used by the CLI. Raised with Area B.
 - Resuming still requires `--dataset`. Checking that it matches the original run's

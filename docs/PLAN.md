@@ -109,8 +109,8 @@ Goal: graph runs the full offline pipeline and writes JSONL + snapshot.
 ### Sprint 3: LLM + self-critique (Nov 2 to Nov 15)
 Goal: live planner and 4 supervisors with bounded revision loop.
 **Milestone: demonstrate R² improvement across iterations (e.g. ~0.26 to ~0.79).**
-- [x] A: pydantic-ai planner, 4 supervisors, exponential backoff (#35, #39, #40)
-  (building a model from `--provider` is still open)
+- [x] A: pydantic-ai planner, 4 supervisors, exponential backoff (#35, #39, #40).
+  The CLI can use Gemini for planning.
 - [ ] D: compaction at ~8k tokens without losing audit evidence
 - [ ] C: log-transform target, QuantileTransformer option
 - [ ] B + A: test proving LLM text cannot bypass a failed deterministic gate (NFR-003)

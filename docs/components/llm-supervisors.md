@@ -1,8 +1,8 @@
 # LLM Prompts & Supervisors
 
 - Owner: Area A (Bellarose)
-- Status: Partial. Offline planner, live planner, and all four gates are implemented.
-  The live planner can't build a model from `--provider` yet.
+- Status: Offline and Gemini planning are available through the CLI, with four
+  deterministic gates.
 - Requirements: FR-2.1, FR-2.2, FR-005, FR-006, FR-007, FR-008, FR-010, FR-011, FR-012,
   FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008, NFR-2
 
@@ -18,9 +18,10 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `ProfileInput` | pydantic model (`agents/plan_generator.py`) | The planner's view of the dataset profile. Same field names as Area C's `DatasetProfile`, plus `n_classes`. |
 | `is_imbalanced` | `(profile: ProfileInput) -> bool` | Whether the minority class is under the imbalance line, scaled for multi-class. |
 | `offline_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | Fixed rules, deterministic. |
+| `scoring_for` | `(profile: ProfileInput) -> list[str]` | CV scoring from the task and class balance, in priority order. |
 | `profile_input_from` | `(profile: DatasetProfile, framing: TaskInference) -> ProfileInput` | Planner input from Area C's results. Raises if the framing still needs confirming. |
 | `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError` pointing at `agenerate_plan`. |
-| `agenerate_plan` | `async (profile, config, feedback=(), model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
+| `agenerate_plan` | `async (profile, config, feedback=(), model=None) -> ExecutionPlan` | Offline for `provider="none"`, otherwise `live_plan` with the given model. |
 | `live_plan` | `async (profile, config, model, feedback=()) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
 | `build_plan_prompt` | `(profile, config, feedback=()) -> str` | The user prompt: profile facts and every earlier review, oldest first. |
 | `with_backoff` | `async (call, *, max_attempts=4, base_delay=1.0) -> T` | NFR-2 retry with exponential backoff. |
@@ -29,7 +30,7 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `EvaluationInput` | pydantic model (`agents/supervisors.py`) | Stand-in for Area C's `EvaluationReport`, same field names. Holds `MetricInput` and `CVScoreInput`. |
 | `review_outcome` | `(candidates, baseline, plan, config, iteration=0, errors=()) -> SupervisorReview` | Outcome gate (FR-6.1 gate 3). |
 | `FinalSummary` | pydantic model (`agents/supervisors.py`) | The claims the run makes at the end (best model, headline metric, scores, baseline) plus a plain-language `text`. |
-| `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary, for `provider="none"`. Call it after the outcome gate accepts. |
+| `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary for all providers. Call it after the outcome gate accepts. |
 | `review_final_answer` | `(summary, candidates, baseline, plan, outcome, config, iteration=0) -> SupervisorReview` | Final answer gate (FR-6.1 gate 4). |
 | `GATES` | `tuple[str, ...]` | `plan`, `pre_execution`, `outcome`, `final_answer`. |
 
@@ -75,6 +76,8 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
 - Provider errors go through `with_backoff`: 408, 429 and 5xx responses and connection
   errors are retried after 1s, 2s, then 4s. Any other HTTP error fails straight away.
 - The plan is a proposal. It still goes through `review_plan` like an offline plan.
+  The harness applies the deterministic CV scoring policy to the Gemini proposal
+  before review.
 
 ### Plan gate (`review_plan`)
 Deterministic checks, all collected before a verdict:
@@ -168,7 +171,9 @@ spent.
 
 ## Configuration
 - `RunConfig.provider`: `"none"` runs offline. Anything else needs a model passed to
-  `agenerate_plan`.
+  `agenerate_plan`. For `--provider gemini`, the harness passes a Google model
+  configured with `GEMINI_API_KEY` and optional `GEMINI_MODEL`. See the
+  [Gemini quickstart](../../README.md#run-with-gemini).
 - `MAX_ATTEMPTS` (4), `BASE_DELAY_SECONDS` (1.0), `RETRY_STATUS` in `plan_generator.py`:
   backoff settings.
 - `RunConfig.seed`: copied into the plan and checked by the plan gate.
@@ -192,10 +197,7 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   retry on a 400, and `provider="none"` never calling the model.
 
 ## Known limitations
-- The live planner needs a model passed in. Building one from `--provider` (for Ollama,
-  locally or on the HPC) needs the `openai` extra for pydantic-ai, which is a
-  `pyproject.toml` change and comes in its own PR.
-- There's no test against a real model yet.
+- The automated suite mocks provider responses and runs without network access.
 - The final summary is fixed-rule only. A live, model-written summary would go through
   the same gate.
 - No train-vs-test check yet. The sponsor suggested using one only to make the

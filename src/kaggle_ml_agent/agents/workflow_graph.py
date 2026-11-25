@@ -208,7 +208,11 @@ class Plan(WorkflowNode):
 
     async def run(self: Plan, ctx: Ctx) -> ReviewPlan:
         """Run the stage, then go to ``review_plan``."""
-        self.call_stage(ctx)
+        if ctx.state.config.provider == "gemini":
+            # The synchronous harness stage owns the live planner's event loop.
+            await asyncio.to_thread(self.call_stage, ctx)
+        else:
+            self.call_stage(ctx)
         return ReviewPlan()
 
 

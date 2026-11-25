@@ -176,6 +176,13 @@ def _candidates_for(task: TaskType) -> list[CandidateModel]:
     return [linear, forest]
 
 
+def scoring_for(profile: ProfileInput) -> list[str]:
+    """Choose the CV scorers from the task and class balance, in priority order."""
+    if profile.task_type is TaskType.REGRESSION:
+        return ["neg_mean_absolute_error", "neg_root_mean_squared_error", "r2"]
+    return ["f1_macro", "accuracy"] if is_imbalanced(profile) else ["accuracy", "f1_macro"]
+
+
 def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
     """Build a plan from fixed rules. Same inputs, same plan."""
     is_classification = profile.task_type is TaskType.CLASSIFICATION
@@ -196,12 +203,9 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
     baseline: Baseline
     if is_classification:
         strategy = "StratifiedKFold"
-        # The first metric picks the winner, so F1 goes first when imbalanced.
-        scoring = ["f1_macro", "accuracy"] if is_imbalanced(profile) else ["accuracy", "f1_macro"]
         baseline = "DummyClassifier"
     else:
         strategy = "KFold"
-        scoring = ["neg_mean_absolute_error", "neg_root_mean_squared_error", "r2"]
         baseline = "DummyRegressor"
 
     return ExecutionPlan(
@@ -230,7 +234,7 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
             # 1000 is our call, not a requirement. Fewer folds on small data so
             # the test folds aren't tiny.
             n_splits=5 if profile.n_rows >= 1000 else 3,
-            scoring=scoring,
+            scoring=scoring_for(profile),
             search_method="GridSearchCV",
         ),
     )
@@ -323,6 +327,7 @@ def build_plan_prompt(
         f"Categorical columns: {_columns(profile.categorical_columns)}",
         f"Missing values: {'yes' if profile.has_missing_values else 'no'}",
         f"Random seed: {config.seed}",
+        f"CV scoring to copy in order: {', '.join(scoring_for(profile))}",
         # #41. Only what Area C can fit, from the same list the plan gate checks.
         f"Models you can use: {', '.join(supported_candidates(profile.task_type))}",
     ]
@@ -397,7 +402,7 @@ async def live_plan(
 
 
 def generate_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
-    """Entry point for offline runs. The graph uses `agenerate_plan`."""
+    """Generate an offline plan for the synchronous harness."""
     if config.provider == "none":
         return offline_plan(profile, config)
     raise NotImplementedError(
@@ -412,10 +417,10 @@ async def agenerate_plan(
     feedback: Sequence[SupervisorReview] = (),
     model: Model | str | None = None,
 ) -> ExecutionPlan:
-    """Entry point the graph's Plan node awaits.
+    """Generate a plan with an optional model supplied by the caller.
 
     `provider="none"` always uses the offline planner. Otherwise pass a model;
-    building one from `config.provider` isn't wired up yet.
+    the harness supplies one for Gemini.
 
     Args:
         profile: The dataset profile.
