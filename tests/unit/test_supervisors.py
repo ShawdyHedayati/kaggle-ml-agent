@@ -37,7 +37,7 @@ def test_plan_gate_allows_plain_kfold_on_balanced_data(churn_profile, config):
     balanced = churn_profile.model_copy(update={"minority_class_fraction": 0.48})
     plan = offline_plan(balanced, config)
     plan.cv.strategy = "KFold"
-    plan.split.stratify = False
+    plan.split.stratify = True
     assert review_plan(plan, balanced, config).decision is Decision.ACCEPT
 
 
@@ -215,7 +215,7 @@ def test_plan_gate_scales_the_line_for_multi_class(churn_profile, config):
     )
     plan = offline_plan(ten_classes, config)
     plan.cv.strategy = "KFold"
-    plan.split.stratify = False
+    plan.split.stratify = True
     assert review_plan(plan, ten_classes, config).decision is Decision.ACCEPT
 
 

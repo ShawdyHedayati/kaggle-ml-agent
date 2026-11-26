@@ -28,6 +28,7 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `review_plan` | `(plan, profile, config, iteration=0) -> SupervisorReview` | Plan gate (FR-008). |
 | `review_pre_execution` | `(dataset_path, plan) -> SupervisorReview` | Pre-execution gate. Reads the CSV header only. |
 | `EvaluationInput` | pydantic model (`agents/supervisors.py`) | Stand-in for Area C's `EvaluationReport`, same field names. Holds `MetricInput` and `CVScoreInput`. |
+| `DevelopmentReviewInput` | pydantic model (`agents/supervisors.py`) | CV-only selection boundary; contains no final metrics, labels, or predictions. |
 | `review_outcome` | `(candidates, baseline, plan, config, iteration=0, errors=()) -> SupervisorReview` | Outcome gate (FR-6.1 gate 3). |
 | `FinalSummary` | pydantic model (`agents/supervisors.py`) | The claims the run makes at the end (best model, headline metric, scores, baseline) plus a plain-language `text`. |
 | `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary for all providers. Call it after the outcome gate accepts. |
@@ -78,6 +79,8 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
 - The plan is a proposal. It still goes through `review_plan` like an offline plan.
   The harness applies the deterministic CV scoring policy to the Gemini proposal
   before review.
+- Winner selection converts each fit result to `DevelopmentReviewInput` and ranks only
+  CV means. A missing development selection metric cannot fall back to test scores.
 
 ### Plan gate (`review_plan`)
 Deterministic checks, all collected before a verdict:
@@ -116,7 +119,7 @@ Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidenc
 ### Outcome gate (`review_outcome`)
 Runs after `evaluate`, before anything is reported. Deterministic checks, all
 collected before a verdict:
-1. Any step error passed in `errors` asks for a retry (FR-6.1).
+1. Any step error passed in `errors` is recorded with remediation evidence.
 2. Every report (baseline and candidates) is for the plan's task type.
 3. The baseline is the one the plan named.
 4. Every planned candidate has an evaluation, and nothing was evaluated that the plan
@@ -124,21 +127,23 @@ collected before a verdict:
 5. Each report has the required test metrics: `mae`, `rmse`, `r2` for regression;
    `accuracy`, `f1_macro` for classification. A metric with no value needs an
    `unavailable_reason` (FR-014).
-6. The best candidate beats the baseline on the compare metric: `r2` for regression,
-   and for classification the plan's first `cv.scoring` metric (`f1_macro` on
-   imbalanced data). A tie counts as not beating it. Every compare metric is higher is
-   better. If a plan reaches the gate with a classification metric `evaluate` doesn't
-   report, like `neg_log_loss`, the gate returns `REVISE` instead of comparing on it.
-7. Regression only: the best candidate's test `r2` is not below 0 (FR-6.1).
+6. The winner is selected by development CV means: `r2` for regression, and for
+   classification the plan's first `cv.scoring` metric (`f1_macro` on imbalanced
+   data). The locked winner must beat the baseline on the final test metric. If CV
+   lacks the selection metric, no candidate is selected and the run is rejected;
+   test metrics never act as a selection fallback.
+7. The final test metrics remain diagnostics and a terminal outcome check. Regression
+   only: a final test `r2` below 0 rejects the run; it cannot trigger replanning.
 8. The best candidate's CV std on the compare metric is at most `FOLD_STD_LIMIT`
-   (0.10). Skipped if the search didn't score that metric.
+   (0.10). This is development evidence; any resulting non-accept decision at the
+   outcome gate is terminal.
 
 There's no train/test gap check. The sponsor advised against it (2026-10-27): a tree
 model with a bigger gap can still have the better test score, and a gap check would
 throw it out. Fold variation is the overfitting signal instead.
 
-No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
-spent, the same as the plan gate.
+No findings: `ACCEPT`. Any finding returns terminal `REJECT`. Final test evidence
+never returns to the planner, and `max_iterations` applies only before fitting.
 
 ### Final answer gate (`review_final_answer`)
 Runs inside `persist`, before the summary is shown. Checks each claim in the
@@ -177,7 +182,8 @@ spent.
 - `MAX_ATTEMPTS` (4), `BASE_DELAY_SECONDS` (1.0), `RETRY_STATUS` in `plan_generator.py`:
   backoff settings.
 - `RunConfig.seed`: copied into the plan and checked by the plan gate.
-- `RunConfig.max_iterations`: revision budget for the plan gate and the outcome gate.
+- `RunConfig.max_iterations`: revision budget for pre-evaluation plan review. The
+  outcome gate's revise/reject is terminal after final scoring.
 - `IMBALANCE_THRESHOLD` in `plan_generator.py` (re-exported from `supervisors.py`): 0.20
   for two classes. Our choice, confirmed by the sponsor on 2026-10-27.
 - `REQUIRED_METRICS` in `supervisors.py`: test metrics the outcome gate requires.
@@ -190,7 +196,7 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   rejection of an unknown estimator, a fold count of 7, and a search budget of 50.
 - `tests/unit/test_supervisors.py`: each plan-gate check (including estimator vs. task in
   both directions) and the pre-execution gate cases, including a CSV with a BOM.
-- `tests/unit/test_outcome_gate.py`: each outcome-gate check, the revision budget, and a
+- `tests/unit/test_outcome_gate.py`: each outcome-gate check, terminal rejection, and a
   report shaped like Area C's `EvaluationReport`.
 - `tests/unit/test_live_planner.py`: the live planner against pydantic-ai's
   `FunctionModel`: parsing, feedback in the prompt, schema retries, backoff timing, no
@@ -203,11 +209,14 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - No train-vs-test check yet. The sponsor suggested using one only to make the
   agent try heavier regularization, not to fail a run. Area C's results don't include
   train scores yet.
-- The outcome gate isn't wired into the graph yet. That's Area B's `review_result` node.
+- Final test evidence may produce a terminal rejection. It cannot be sent back to an
+  LLM planner or used for another fit (ADR 0006).
 - `ProfileInput` stays the planner's own input. `profile_input_from` builds it from Area C's
   `DatasetProfile` and `TaskInference` (ADR 0003).
 
 ## Changelog
+- 2026-11-26: select the reported winner from development CV; final test metrics may
+  reject the run but cannot return to the planner (ADR 0006)
 - 2026-09-29: scaffold created
 - 2026-10-14: offline planner, plan schema, plan gate, and pre-execution gate
 - 2026-10-14: plan gate checks estimator vs. task; pre-execution gate handles a BOM

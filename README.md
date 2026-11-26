@@ -52,7 +52,9 @@ the alias. To keep the model fixed across runs, set `GEMINI_MODEL` in `.env` to
 a specific model ID that supports structured output and is available to your
 project. See [Google's Gemini model versions](https://ai.google.dev/gemini-api/docs/models#model-versions).
 
-Add `--runner graph` to enable bounded replanning when a gate asks for a revision.
+Add `--runner graph` to enable bounded replanning when the pre-evaluation plan gate
+asks for a revision. A final outcome review is terminal and cannot replan from test
+metrics.
 Use `mise run demo` for an offline run.
 
 ## Layout

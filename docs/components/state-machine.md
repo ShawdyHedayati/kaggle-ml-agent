@@ -69,7 +69,7 @@ All in `src/kaggle_ml_agent/agents/workflow_graph.py`.
 | `review_plan` | `prepare_and_search` (accept), `plan` (revise, bounded), end `REJECTED` | `review_plan`: A `review_plan` + `review_pre_execution` | the stricter of the two `Decision`s |
 | `prepare_and_search` | `evaluate` | `prepare_and_search`: C `split_data`, `build_preprocessor`, `search_and_fit` | |
 | `evaluate` | `review_result` | `evaluate`: C `evaluate` | |
-| `review_result` | `persist` (accept), `plan` (revise, bounded), end `REJECTED` | `review_result`: A `review_outcome` | `Decision` |
+| `review_result` | `persist` (accept), end `REJECTED` (reject) | `review_result`: A `review_outcome` | terminal decision; final test evidence cannot replan |
 | `persist` | end `COMPLETED` (accept), end `REJECTED` | `persist`: A `offline_summary`, `review_final_answer` | `Decision` |
 
 A gate stage that returns no `Decision` is a wiring bug and raises `RuntimeError`.
@@ -100,20 +100,21 @@ stateDiagram-v2
   evaluate --> review_result
   review_result --> decision_3
   decision_3 --> persist: accept
-  decision_3 --> plan: revise (bounded)
-  decision_3 --> [*]: reject / budget spent
+  decision_3 --> [*]: revise or reject
   persist --> [*]: completed, or rejected by the final answer gate
 ```
 
 ### Replan budget
-`config.max_iterations` counts plan attempts. A revise from either gate increments
-`current_iteration` and goes back to `plan` while `current_iteration + 1 <
-max_iterations`; otherwise the run ends `REJECTED`. With the default of 3, the planner
-runs at most three times. Both gates share the one budget.
+`config.max_iterations` bounds plan-gate revisions before fitting. A plan-gate revise
+increments `current_iteration` and returns to `plan` while budget remains. The final
+outcome gate runs after held-out scoring; its revise or reject is terminal and never
+changes the plan or starts another fit. With the default of 3, the planner runs at
+most three times before final evaluation.
 
-This is the one place the graph and the linear runner differ: the linear runner ends
-`REJECTED` on the first revise. On the bundled fixture both gates accept, so the two
-runners visit the same stages.
+Plan review remains the one place where the graph can revise and the linear runner
+ends on the first revise. After final evaluation, both runners treat a non-accept
+outcome as terminal. On the bundled fixture both gates accept, so the runners visit
+the same stages.
 
 ### Pausing for ask_user
 `run_workflow` steps through the graph with `graph.iter()`. When the next node to run
@@ -125,7 +126,8 @@ node encoded by `NODE_REGISTRY` as pending, and returns with `outcome = None`.
 ## Failure modes
 | What | Detected by | Caller sees |
 | -- | -- | -- |
-| Gate keeps revising | replan budget | `outcome = REJECTED` |
+| Plan gate keeps revising | plan replan budget | `outcome = REJECTED` |
+| Final outcome gate asks to revise | terminal evaluation boundary | `outcome = REJECTED`, no further plan or fit |
 | Gate rejects | `Decision.REJECT` | `outcome = REJECTED` |
 | Final answer gate does not accept | `persist` | `outcome = REJECTED` |
 | No target, or ambiguous task | `frame_task` stage raises `NeedsInputError` | `outcome = None`, `current_stage = "ask_user"`, question in the pending node |
@@ -147,8 +149,7 @@ node encoded by `NODE_REGISTRY` as pending, and returns with `outcome = None`.
   `pending_question` returns it; a finished run has no pending question;
 - a plan gate that always revises ends `REJECTED` after `max_iterations` plans;
 - a plan reject ends immediately;
-- an outcome revise replans once, then completes;
-- an outcome gate that always revises ends `REJECTED` after `max_iterations` plans;
+- an outcome revise ends `REJECTED` without another plan or evaluation;
 - an outcome reject ends without reaching `persist`;
 - a final answer gate reject ends `REJECTED` at `persist`;
 - a gate stage that returns no decision raises;
@@ -176,6 +177,8 @@ answer.
   resume (FR-019) is not possible yet.
 
 ## Changelog
+- 2026-11-26: final outcome revise is terminal; only pre-evaluation plan review can
+  return to `plan` (ADR 0006)
 - 2026-09-29: scaffold created
 - 2026-10-14: purpose, requirements, planned interface, and spike diagram added
 - 2026-10-25: skeleton graph with stub nodes, transitions table, replan budget, ask_user pause

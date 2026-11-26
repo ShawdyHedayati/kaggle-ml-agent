@@ -21,11 +21,23 @@ return a `Decision`. The harness runs them two ways (`--runner`):
 - **`linear`** (default): `STAGES` in order. Any gate that doesn't accept ends the run.
 - **`graph`**: the pydantic-graph workflow, with the `RunContext` in `GraphDeps.run`.
   Each node calls its stage and routes on the `Decision` (#46); a revise replans,
-  bounded by `--max-iterations`. When the graph pauses for `ask_user`, the question
+  bounded by `--max-iterations` during plan review. A final outcome revise is terminal.
+  When the graph pauses for `ask_user`, the question
   comes from the snapshot's pending node (`pending_question`), and the final snapshot
   keeps that pending node.
 
 The CLI, the events and the artifacts are the same either way.
+
+### Evaluation boundary
+
+When `--target` is provided, the harness assigns row positions before profiling
+features. Assignment uses target labels only for task-appropriate stratification,
+the configured seed, and a fixed 80/20 split. Rows with missing targets are excluded;
+positional membership remains unambiguous when DataFrame index labels repeat.
+Feature profiling, numeric-text coercion rules, planner input, and target-transform
+selection use development rows. Candidate selection uses development CV scores.
+After that selection, the final evaluation is terminal evidence: an outcome other
+than accept rejects the run and never invokes the planner again.
 
 It does not:
 - read or write `scratchpad.json` itself: the run store owns the file and its format
@@ -110,8 +122,9 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
    below -1 is fit on `log1p(target)` (`target_transform="log1p"`); metrics stay on the
    original scale. The choice is a `decision` event and `summary.json`'s
    `target_transform`.
-7. `evaluate`: `evaluate` on the test set for every fitted model.
-8. `review_result`: outcome gate. Accept goes on, anything else ends `rejected`.
+7. `evaluate`: `evaluate` on the held-out test set after the selection is fixed.
+8. `review_result`: outcome gate. Accept goes on, anything else ends `rejected`
+   without another planner call.
 9. `persist`: Area A's `offline_summary` writes the plain-language result, and the
    final answer gate checks every claim in it against the numbers. Accept gives
    `completed` and the summary goes at the top of `report.md`; anything else ends
@@ -241,6 +254,8 @@ scikit-learn datasets offline and prints one line each.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-11-26: assign rows before feature profiling; development CV locks the final
+  winner, and final evaluation cannot trigger another plan (ADR 0006)
 - 2026-09-29: scaffold created
 - 2026-10-28: `--state-file` now names a run in the store (`<root>/<run_id>/scratchpad.json`) instead of a bare `WorkflowState` file; default changed to "new run"; component doc filled in
 - 2026-11-17: harness with a linear runner, input manifest, `summary.json` / `report.md`,

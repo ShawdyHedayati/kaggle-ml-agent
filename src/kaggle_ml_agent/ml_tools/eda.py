@@ -112,7 +112,7 @@ def _split_numeric_text(text: str) -> tuple[float, str, bool] | None:
     return value, unit, is_range
 
 
-def _parse_numeric_text(series: pd.Series) -> _ParsedText:
+def _parse_numeric_text(series: pd.Series, unit_override: str | None = None) -> _ParsedText:
     """Read numbers stored as text, with currency, units, and ranges.
 
     The column's unit is the most common one among values that parse (a bare number
@@ -123,7 +123,13 @@ def _parse_numeric_text(series: pd.Series) -> _ParsedText:
     """
     splits = [_split_numeric_text(v) if isinstance(v, str) else None for v in series]
     units = Counter(s[1] for s in splits if s is not None and s[1])
-    unit = units.most_common(1)[0][0] if units else ("" if any(splits) else None)
+    unit = (
+        unit_override
+        if unit_override is not None
+        else units.most_common(1)[0][0]
+        if units
+        else ("" if any(splits) else None)
+    )
     values = []
     n_ranges = 0
     for split in splits:
@@ -142,7 +148,7 @@ def _parse_numeric_text(series: pd.Series) -> _ParsedText:
 
 @register_tool("coerce_numeric_columns")
 def coerce_numeric_columns(
-    df: pd.DataFrame, columns: list[str]
+    df: pd.DataFrame, columns: list[str], units: dict[str, str | None] | None = None
 ) -> tuple[pd.DataFrame, list[CoercionReport]]:
     """Convert numbers stored as text to floats.
 
@@ -156,6 +162,8 @@ def coerce_numeric_columns(
     Args:
         df: Input data. Not modified.
         columns: Columns to convert, usually `DatasetProfile.numeric_like_text_columns`.
+        units: Optional fitted unit per column. When supplied, these units are applied
+            consistently to every row rather than inferred from the rows being transformed.
 
     Returns:
         A copy of `df` with those columns converted, and one report per column.
@@ -171,7 +179,7 @@ def coerce_numeric_columns(
     reports = []
     for column in columns:
         original = df[column]
-        result = _parse_numeric_text(original)
+        result = _parse_numeric_text(original, (units or {}).get(column))
         parsed = result.values
         failed = original.notna() & parsed.isna()
         out[column] = parsed.astype("float64")

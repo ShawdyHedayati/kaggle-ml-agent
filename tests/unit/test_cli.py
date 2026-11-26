@@ -56,7 +56,7 @@ def test_main_runs_gemini_offline_with_mocked_response(
         task_type=TaskType.REGRESSION,
         numeric_columns=[],
         categorical_columns=[],
-        n_rows=60,
+        n_rows=48,
     )
     proposal = offline_plan(profile, RunConfig(dataset=str(cars_csv)))
     proposal.cv.scoring = ["r2"]
@@ -66,7 +66,11 @@ def test_main_runs_gemini_offline_with_mocked_response(
 
     async def generate_content(self, *, model, contents, config):
         assert model == expected_model
-        prompts.append(contents[-1].parts[0].text)
+        last = contents[-1]
+        if isinstance(last, dict):
+            prompts.append(last["parts"][0]["text"])
+        else:
+            prompts.append(last.parts[0].text)
         reply = replies.pop(0)
         return GenerateContentResponse(
             candidates=[

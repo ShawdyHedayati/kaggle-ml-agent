@@ -260,12 +260,16 @@ class ReviewResult(WorkflowNode):
 
     name: ClassVar[str] = "review_result"
 
-    async def run(self: ReviewResult, ctx: Ctx) -> Persist | Plan | End[WorkflowState]:
-        """Accept goes to ``persist``; revise replans (bounded); reject ends."""
+    async def run(self: ReviewResult, ctx: Ctx) -> Persist | End[WorkflowState]:
+        """Accept goes to ``persist``; every other final evaluation ends the run.
+
+        The final test set is terminal evidence. Its metrics may determine whether
+        the run is accepted, but can never trigger another plan or fit.
+        """
         decision = self.call_gate(ctx)
         if decision is Decision.ACCEPT:
             return Persist()
-        return _replan_or_reject(ctx, decision)
+        return _finish(ctx.state, RunOutcome.REJECTED)
 
 
 @dataclass

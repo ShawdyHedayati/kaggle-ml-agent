@@ -6,7 +6,7 @@ Requirements: FR-6.1, FR-008, FR-014, FR-016.
 Gates (each returns models.SupervisorReview):
     1. plan: validates plan structure.
     2. pre_execution: file path and target column exist (deterministic, no LLM).
-    3. outcome: checks step metrics; requests retry on error or R^2 < 0.
+    3. outcome: checks final metrics and returns a terminal accept/reject.
     4. final_answer: validates the final report before display.
 
 Deterministic checks run first. The LLM may add critique but cannot override a
@@ -20,7 +20,7 @@ import math
 from collections.abc import Mapping, Sequence, Sized
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .llm_models import NEEDS_SCALING, ExecutionPlan
 from .models import Decision, RunConfig, SupervisorReview, TaskType
@@ -182,6 +182,18 @@ def review_plan(
             f"Plan seed is {plan.split.random_state} but the run is configured with {config.seed}"
         )
         recommendations.append(f"Set split.random_state={config.seed}")
+    if plan.split.test_size != 0.2:
+        evidence.append(
+            f"Plan test_size is {plan.split.test_size}, but this workflow fixes it at 0.2"
+        )
+        recommendations.append("Set split.test_size=0.2")
+    expected_stratify = task is TaskType.CLASSIFICATION
+    if plan.split.stratify != expected_stratify:
+        evidence.append(
+            f"Plan stratify={plan.split.stratify} disagrees with the fixed "
+            f"{task.value} split policy"
+        )
+        recommendations.append(f"Set split.stratify={expected_stratify}")
 
     problem = _metrics_fit_task(plan, imbalanced)
     if problem:
@@ -362,6 +374,19 @@ class EvaluationInput(BaseModel):
         return next((m.value for m in self.metrics if m.name == name), None)
 
 
+class DevelopmentReviewInput(BaseModel):
+    """Selection evidence available before final evaluation.
+
+    This boundary deliberately has no test metrics, labels, or predictions. Winner
+    selection consumes this model rather than `EvaluationInput`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    estimator: str
+    cv_scores: dict[str, CVScoreInput] = Field(default_factory=dict)
+
+
 # Test metrics FR-5.1 asks for.
 REQUIRED_METRICS: dict[TaskType, tuple[str, ...]] = {
     TaskType.REGRESSION: ("mae", "rmse", "r2"),
@@ -394,13 +419,27 @@ def _metric_problems(report: EvaluationInput) -> list[str]:
 
 
 def _best(
-    candidates: Sequence[EvaluationInput], metric: str
-) -> tuple[EvaluationInput, float] | None:
-    """Pick the candidate with the highest compare metric, skipping blanks."""
-    scored = [(c, v) for c in candidates if (v := c.value(metric)) is not None]
+    candidates: Sequence[DevelopmentReviewInput], metric: str
+) -> tuple[DevelopmentReviewInput, float] | None:
+    """Pick the highest development CV mean; plan order breaks exact ties."""
+    scored = [
+        (candidate, score.mean)
+        for candidate in candidates
+        if (score := candidate.cv_scores.get(metric)) is not None
+    ]
     if not scored:
         return None
     return max(scored, key=lambda pair: pair[1])
+
+
+def _development_best(
+    candidates: Sequence[EvaluationInput], metric: str
+) -> tuple[DevelopmentReviewInput, float] | None:
+    """Build CV-only review values before ranking evaluated candidate records."""
+    inputs = [
+        DevelopmentReviewInput(estimator=c.estimator, cv_scores=c.cv_scores) for c in candidates
+    ]
+    return _best(inputs, metric)
 
 
 def review_outcome(
@@ -413,8 +452,8 @@ def review_outcome(
 ) -> SupervisorReview:
     """FR-6.1 gate 3. Runs after evaluate, before anything is reported.
 
-    `errors` is any step error the graph caught. Problems give REVISE until
-    config.max_iterations is used up, then REJECT, same as the plan gate.
+    `errors` is any step error the harness caught. Any finding returns REJECT because
+    final evaluation is terminal and must never route back to planning.
     """
     evidence: list[str] = []
     recommendations: list[str] = []
@@ -422,7 +461,7 @@ def review_outcome(
 
     for error in errors:
         evidence.append(f"Step error: {error}")
-        recommendations.append("Retry the failed step")
+        recommendations.append("Fix the failed step before starting a new run")
 
     # Metrics from the wrong task aren't comparable.
     for report in (baseline, *candidates):
@@ -453,8 +492,9 @@ def review_outcome(
             recommendations.append(f"Re-run evaluate for {report.estimator}")
 
     metric = _compare_metric(plan)
-    best = _best(candidates, metric)
-    base_score = baseline.value(metric)
+    best = _development_best(candidates, metric)
+    base_cv = baseline.cv_scores.get(metric)
+    base_score = base_cv.mean if base_cv is not None else baseline.value(metric)
 
     # Only compare on metrics where higher is better and evaluate reports them.
     # The plan gate already checks this, but a plan can reach here without it.
@@ -466,7 +506,16 @@ def review_outcome(
         evidence.append(f"No candidate has a {metric} to compare")
         recommendations.append("Re-run evaluate on the candidates")
     else:
-        model, score = best
+        selected, _development_score = best
+        model = next(
+            candidate for candidate in candidates if candidate.estimator == selected.estimator
+        )
+        score = model.value(metric)
+        base_score = baseline.value(metric)
+        if score is None:
+            evidence.append(f"Best candidate {model.estimator} has no final {metric} score")
+            recommendations.append("Inspect the final evaluation metrics")
+            score = float("nan")
         if base_score is None:
             evidence.append(f"Baseline {baseline.estimator} has no {metric} to compare")
             recommendations.append("Re-run evaluate on the baseline")
@@ -475,11 +524,16 @@ def review_outcome(
                 f"Best candidate {model.estimator} {metric} {score:.3f} doesn't beat "
                 f"{baseline.estimator} at {base_score:.3f}"
             )
-            recommendations.append("Revise the candidates or preprocessing")
-        # FR-6.1. Below 0 is worse than predicting the mean.
+            recommendations.append(
+                "Review the candidate and preprocessing choices before a new run"
+            )
+        # FR-6.1. A final regression R2 below 0 is a terminal failure. It does not
+        # feed back to the planner because ReviewResult has no replan edge.
         if task is TaskType.REGRESSION and score < 0:
             evidence.append(f"Best candidate {model.estimator} has test r2 {score:.3f}, below 0")
-            recommendations.append("Revise the candidates or preprocessing")
+            recommendations.append(
+                "Review the candidate and preprocessing choices before a new run"
+            )
         # Big swings between folds means it isn't generalizing. Skipped if not scored.
         cv = model.cv_scores.get(metric)
         if cv is not None and cv.std > FOLD_STD_LIMIT:
@@ -491,7 +545,13 @@ def review_outcome(
             recommendations.append("Try heavier regularization or a simpler model")
 
     if not evidence and best is not None and base_score is not None:
-        model, score = best
+        selected, _development_score = best
+        model = next(
+            candidate for candidate in candidates if candidate.estimator == selected.estimator
+        )
+        score = model.value(metric)
+        if score is None:
+            raise RuntimeError("The outcome gate accepted without a final candidate score")
         return SupervisorReview(
             gate="outcome",
             decision=Decision.ACCEPT,
@@ -502,19 +562,9 @@ def review_outcome(
             ],
         )
 
-    # max_iterations counts plan attempts, the same as the graph (state-machine.md).
-    if iteration + 1 >= config.max_iterations:
-        evidence.append(f"Revision budget spent (plan {iteration + 1} of {config.max_iterations})")
-        return SupervisorReview(
-            gate="outcome",
-            decision=Decision.REJECT,
-            evidence=evidence,
-            recommendations=recommendations,
-        )
-
     return SupervisorReview(
         gate="outcome",
-        decision=Decision.REVISE,
+        decision=Decision.REJECT,
         evidence=evidence,
         recommendations=recommendations,
     )
@@ -564,11 +614,15 @@ def offline_summary(
         ValueError: If no candidate or the baseline has a score to compare on.
     """
     metric = _compare_metric(plan)
-    best = _best(candidates, metric)
+    best = _development_best(candidates, metric)
     base_score = baseline.value(metric)
     if best is None or base_score is None:
         raise ValueError(f"Nothing to summarize: no {metric} to compare on")
-    model, score = best
+    selected, _development_score = best
+    model = next(candidate for candidate in candidates if candidate.estimator == selected.estimator)
+    score = model.value(metric)
+    if score is None:
+        raise ValueError(f"Nothing to summarize: selected model has no final {metric} score")
 
     target = plan.framing.target_column
     if plan.framing.task_type is TaskType.REGRESSION:
@@ -643,7 +697,7 @@ def review_final_answer(
             )
         recommendations.append(f"Lead with {metric}")
 
-    best = _best(candidates, metric)
+    best = _development_best(candidates, metric)
     if best is not None and summary.best_model != best[0].estimator:
         evidence.append(
             f"Summary calls {summary.best_model} the best, but {best[0].estimator} "

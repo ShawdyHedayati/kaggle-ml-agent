@@ -39,17 +39,18 @@ def _run(tmp_path, dataset, run_id="r1", **config):
 def test_cars_fixture_completes_and_writes_artifacts(cars_csv, tmp_path):
     result = _run(tmp_path, cars_csv, target="price")
 
-    assert result.status == "completed"
+    assert result.status == "completed", result.summary.get("reviews")
     assert result.exit_code == 0
     assert result.summary["stages"] == STAGES
     for name in ("manifest.json", "summary.json", "report.md", "scratchpad.json"):
         assert (result.run_dir / name).exists()
     models = {row["model"] for row in result.summary["results"]}
-    assert models == {"DummyRegressor", "Ridge", "RandomForest"}
+    assert models == {"DummyRegressor", result.summary["selection"]["estimator"]}
+    assert result.summary["selection"]["method"] == "development_cv"
     report = (result.run_dir / "report.md").read_text(encoding="utf-8")
     assert "Test-set results" in report
     final = result.summary["final_answer"]
-    assert final["best_model"] == "Ridge"
+    assert final["best_model"] == result.summary["selection"]["estimator"]
     assert final["text"] in report
 
 
@@ -153,6 +154,32 @@ def test_noise_target_is_rejected_by_the_outcome_gate(tmp_path):
     assert result.summary["reviews"][-1]["gate"] == "outcome"
 
 
+def test_no_candidate_qualifies_before_final_evaluation(tmp_path, monkeypatch):
+    rng = np.random.default_rng(5)
+    df = pd.DataFrame({"x": rng.normal(size=90), "y": rng.normal(size=90)})
+    path = _csv(tmp_path, df)
+    original_search = harness.search_and_fit
+
+    def fail_candidates(split, preprocessor, estimator, *args, **kwargs):
+        if estimator != "DummyRegressor":
+            raise ValueError("candidate fit deliberately unavailable")
+        return original_search(split, preprocessor, estimator, *args, **kwargs)
+
+    monkeypatch.setattr(harness, "search_and_fit", fail_candidates)
+    result = harness.run(
+        RunConfig(dataset=str(path), target="y", task=TaskType.REGRESSION),
+        tmp_path / "runs",
+        "no-candidate",
+        runner="graph",
+    )
+
+    assert result.status == "rejected"
+    assert result.summary["selection"]["estimator"] is None
+    assert [row["model"] for row in result.summary["results"]] == ["DummyRegressor"]
+    assert result.summary["stages"].count("plan") == 1
+    assert result.summary["stages"].count("evaluate") == 1
+
+
 def test_bad_input_is_an_input_failure(tmp_path):
     result = _run(tmp_path, tmp_path / "missing.csv", target="y")
 
@@ -191,6 +218,48 @@ def test_runs_are_reproducible(cars_csv, tmp_path):
     second = _run(tmp_path, cars_csv, "b", target="price").summary["results"]
 
     assert first == second
+
+
+@pytest.mark.parametrize("runner", ["linear", "graph"])
+def test_final_rows_cannot_change_the_development_selection(tmp_path, runner, monkeypatch):
+    rng = np.random.default_rng(31)
+    n = 120
+    x = rng.normal(size=n)
+    df = pd.DataFrame({"x": x, "noise": rng.normal(size=n), "y": 5 * x + rng.normal(size=n)})
+    _, test_positions = harness.assign_split_positions(df, "y", TaskType.REGRESSION, seed=42)
+    changed = df.copy()
+    changed.loc[changed.index[test_positions], "x"] += 1_000_000
+    changed.loc[changed.index[test_positions], "y"] += 2_000_000
+    original_path = _csv(tmp_path, df, "original.csv")
+    changed_path = _csv(tmp_path, changed, "changed.csv")
+    planner_inputs = []
+    original_generate = harness.generate_plan
+
+    def capture(profile, config):
+        planner_inputs.append(profile.model_dump())
+        return original_generate(profile, config)
+
+    monkeypatch.setattr(harness, "generate_plan", capture)
+    first = harness.run(
+        RunConfig(dataset=str(original_path), target="y", task=TaskType.REGRESSION),
+        tmp_path / "runs",
+        f"first-{runner}",
+        runner=runner,
+    )
+    second = harness.run(
+        RunConfig(dataset=str(changed_path), target="y", task=TaskType.REGRESSION),
+        tmp_path / "runs",
+        f"second-{runner}",
+        runner=runner,
+    )
+
+    assert planner_inputs[0] == planner_inputs[1]
+    assert first.summary["profile"] == second.summary["profile"]
+    assert first.summary["selection"] == second.summary["selection"]
+    assert first.summary["plan"] == second.summary["plan"]
+    assert first.summary["stages"].count("plan") == second.summary["stages"].count("plan") == 1
+    assert len(first.summary["results"]) == len(second.summary["results"]) == 2
+    assert first.summary["results"] != second.summary["results"]
 
 
 def test_final_answer_leads_with_f1_on_imbalanced_classes(tmp_path):

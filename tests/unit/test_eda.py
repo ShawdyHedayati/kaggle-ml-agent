@@ -162,6 +162,16 @@ def test_coerce_keeps_one_unit_per_column():
     assert (report.unit, report.n_failed, report.failed_examples) == ("cc", 1, ["100 kWh"])
 
 
+def test_coerce_applies_development_fitted_unit_to_held_out_rows():
+    df = pd.DataFrame({"power": ["100 hp", "200 hp", "300 km/h"]})
+
+    out, [report] = coerce_numeric_columns(df, ["power"], units={"power": "hp"})
+
+    assert out["power"].iloc[:2].tolist() == [100.0, 200.0]
+    assert pd.isna(out["power"].iloc[2])
+    assert report.n_failed == 1
+
+
 def test_profile_flags_numbers_with_units_but_not_codes():
     n = 30
     df = pd.DataFrame(

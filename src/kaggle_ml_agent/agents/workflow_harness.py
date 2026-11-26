@@ -78,7 +78,12 @@ from kaggle_ml_agent.ml_tools.eda import (
 from kaggle_ml_agent.ml_tools.framing import infer_task
 from kaggle_ml_agent.ml_tools.metrics import evaluate as evaluate_model
 from kaggle_ml_agent.ml_tools.modeling import ESTIMATORS, search_and_fit
-from kaggle_ml_agent.ml_tools.preprocessing import build_preprocessor, split_data
+from kaggle_ml_agent.ml_tools.preprocessing import (
+    DEFAULT_TEST_SIZE,
+    assign_split_positions,
+    build_preprocessor,
+    split_data,
+)
 from kaggle_ml_agent.ml_tools.schemas import (
     DatasetProfile,
     DataSplit,
@@ -186,6 +191,8 @@ class RunContext:
     errors: list[str] = field(default_factory=list)
     reports: dict[str, EvaluationReport] = field(default_factory=dict)
     outcome_review: SupervisorReview | None = None
+    assigned_positions: tuple[list[int], list[int]] | None = None
+    selected_estimator: str | None = None
 
     @property
     def config(self: RunContext) -> RunConfig:
@@ -344,20 +351,37 @@ def ingest(ctx: RunContext) -> None:
 
 
 def profile(ctx: RunContext) -> None:
-    """Profile the data, converting numbers stored as text first (FR-003, FR-004)."""
+    """Lock row membership, then profile only development rows (FR-003, FR-004)."""
     df = _need(ctx.df, "The data")
     target = ctx.config.target
+    if target is not None:
+        try:
+            ctx.assigned_positions = assign_split_positions(
+                df, target, ctx.config.task, DEFAULT_TEST_SIZE, ctx.config.seed
+            )
+        except ValueError as exc:
+            raise StageError("input", str(exc)) from exc
+        development = df.iloc[ctx.assigned_positions[0]]
+    else:
+        # Target clarification happens in frame_task; no feature-derived decision is
+        # made before the user supplies it.
+        development = df
     try:
-        result = profile_dataset(df, target=target)
+        result = profile_dataset(development, target=target)
         # Numbers stored as text ("$161,000") are converted once, then profiled again.
         if result.numeric_like_text_columns:
-            df, reports = coerce_numeric_columns(df, result.numeric_like_text_columns)
+            _, fit_reports = coerce_numeric_columns(development, result.numeric_like_text_columns)
+            fitted_units: dict[str, str | None] = {r.column: r.unit or "" for r in fit_reports}
+            df, reports = coerce_numeric_columns(
+                df, result.numeric_like_text_columns, units=fitted_units
+            )
             ctx.emit(
                 "tool_call",
                 {"tool": "coerce_numeric_columns", "reports": [r.model_dump() for r in reports]},
             )
             ctx.summary["coerced_columns"] = [r.model_dump() for r in reports]
-            result = profile_dataset(df, target=target)
+            development = df.iloc[ctx.assigned_positions[0]] if ctx.assigned_positions else df
+            result = profile_dataset(development, target=target)
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
     ctx.emit(
@@ -523,6 +547,7 @@ def prepare_and_search(ctx: RunContext) -> None:
             test_size=current.split.test_size,
             seed=current.split.random_state,
             stratify=None if current.split.stratify else False,
+            assigned_positions=ctx.assigned_positions,
         )
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
@@ -556,13 +581,37 @@ def prepare_and_search(ctx: RunContext) -> None:
         ctx.emit("tool_call", {"tool": "search_and_fit", **model.result.model_dump(mode="json")})
     if current.baseline not in fitted:
         raise StageError("model", f"The baseline {current.baseline} could not be fitted: {errors}")
+    metric = (
+        "r2"
+        if framing.task_type is TaskType.REGRESSION
+        else current.cv.scoring[0].removeprefix("neg_")
+    )
+    metric = {"mean_absolute_error": "mae", "root_mean_squared_error": "rmse"}.get(metric, metric)
+    candidates = [c.estimator for c in current.candidates if c.estimator in fitted]
+    scored = [
+        (name, fitted[name].result.cv_scores[metric].mean)
+        for name in candidates
+        if metric in fitted[name].result.cv_scores
+    ]
+    if scored:
+        # max() keeps the earliest planned candidate on an exact tie.
+        ctx.selected_estimator = max(scored, key=lambda pair: pair[1])[0]
+    ctx.summary["selection"] = {
+        "method": "development_cv",
+        "metric": metric,
+        "estimator": ctx.selected_estimator,
+    }
     ctx.split, ctx.fitted, ctx.errors = split, fitted, errors
 
 
 def evaluate(ctx: RunContext) -> None:
-    """Score every fitted model on the test set (FR-014)."""
+    """Score the CV-locked winner and dummy baseline on the final test set (FR-014)."""
     split = _need(ctx.split, "The split")
-    reports = {name: evaluate_model(model, split) for name, model in ctx.fitted.items()}
+    baseline = _need(ctx.plan, "The plan").baseline
+    names: list[str] = [baseline]
+    if ctx.selected_estimator is not None:
+        names.append(ctx.selected_estimator)
+    reports = {name: evaluate_model(ctx.fitted[name], split) for name in names}
     for report in reports.values():
         payload = report.model_dump(mode="json")
         ctx.emit("metric", payload)
@@ -584,6 +633,14 @@ def _evaluation_inputs(
     return baseline, candidates
 
 
+def _selected_plan(ctx: RunContext) -> ExecutionPlan:
+    """Narrow outcome/final-answer checks to the model actually scored on the test set."""
+    current = _need(ctx.plan, "The plan")
+    selected = ctx.selected_estimator
+    candidates = [c for c in current.candidates if c.estimator == selected]
+    return current.model_copy(update={"candidates": candidates})
+
+
 def review_result(ctx: RunContext) -> Decision:
     """Outcome gate (Area A) on the evaluated models."""
     baseline, candidates = _evaluation_inputs(ctx)
@@ -591,7 +648,7 @@ def review_result(ctx: RunContext) -> Decision:
         review_outcome(
             candidates,
             baseline,
-            _need(ctx.plan, "The plan"),
+            _selected_plan(ctx),
             ctx.config,
             ctx.state.current_iteration,
             ctx.errors,
@@ -603,7 +660,7 @@ def review_result(ctx: RunContext) -> Decision:
 
 def persist(ctx: RunContext) -> Decision:
     """Write the final summary and check it with the final answer gate (FR-6.1, FR-016)."""
-    current = _need(ctx.plan, "The plan")
+    current = _selected_plan(ctx)
     baseline, candidates = _evaluation_inputs(ctx)
     summary = offline_summary(candidates, baseline, current, warnings=ctx.errors)
     review = ctx.review(
