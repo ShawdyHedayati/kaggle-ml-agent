@@ -26,6 +26,48 @@ def test_plan_gate_catches_unstratified_cv_on_imbalanced_data(churn_profile, con
     assert any("StratifiedKFold" in r for r in review.recommendations)
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "evidence"),
+    [
+        ("strategy", "GroupKFold", "GroupKFold is unsupported"),
+        ("search_method", "RandomizedSearchCV", "not supported by the executor"),
+    ],
+)
+def test_plan_gate_rejects_executor_choices_without_implementation(
+    house_profile, config, field, value, evidence
+):
+    plan = offline_plan(house_profile, config)
+    setattr(plan.cv, field, value)
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any(evidence in line for line in review.evidence)
+    assert review.recommendations
+
+
+def test_plan_gate_rejects_run_wide_budget_before_execution(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.candidates[0].param_grid = {"alpha": [0.1 * i for i in range(1, 11)]}
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("run-wide budget" in line for line in review.evidence)
+
+
+def test_plan_gate_rejects_an_exclusion_that_is_not_applied_by_profile(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.framing.excluded_columns = ["unknown_feature"]
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("not profile features" in line for line in review.evidence)
+
+
+def test_plan_gate_rejects_duplicate_candidates(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.candidates[1].estimator = plan.candidates[0].estimator
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("duplicated" in line for line in review.evidence)
+
+
 def test_plan_gate_catches_unstratified_split(churn_profile, config):
     plan = offline_plan(churn_profile, config)
     plan.split.stratify = False
@@ -78,7 +120,7 @@ def test_plan_gate_counts_the_grid_not_the_parameters(house_profile, config):
     plan = offline_plan(house_profile, config)
     plan.candidates[1].param_grid = {
         "n_estimators": [50, 100, 200, 400],
-        "max_depth": [5, 10, 20, None],
+        "max_depth": [5, 10, 20, 30],
     }
     review = review_plan(plan, house_profile, config)
     assert review.decision is Decision.REVISE
@@ -237,7 +279,9 @@ def test_plan_gate_catches_a_first_metric_evaluate_does_not_report(churn_profile
     assert any("doesn't report" in e for e in review.evidence)
 
 
-def test_plan_gate_allows_roc_auc_first_on_imbalanced_data(churn_profile, config):
-    plan = offline_plan(churn_profile, config)
-    plan.cv.scoring = ["roc_auc", "accuracy", "f1_macro"]
-    assert review_plan(plan, churn_profile, config).decision is Decision.ACCEPT
+def test_plan_gate_rejects_a_changed_feature_task_or_target(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.framing.target_column = "other_target"
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("requested target" in line for line in review.evidence)

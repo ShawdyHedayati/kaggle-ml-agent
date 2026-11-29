@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeGuard
 
 import numpy as np
 from sklearn.base import BaseEstimator, clone
@@ -21,6 +21,7 @@ from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import Lasso, LogisticRegression, Ridge
+from sklearn.metrics import get_scorer
 from sklearn.model_selection import GridSearchCV, KFold, ParameterGrid, StratifiedKFold
 from sklearn.pipeline import Pipeline
 
@@ -31,6 +32,7 @@ from .schemas import CVScore, DataSplit, FitResult, FittedModel, ParamValue, Tar
 
 # The calibration's search budget: at most 10 combinations, 3-fold CV by default.
 MAX_PARAM_COMBINATIONS = 10
+MAX_RUN_PARAM_COMBINATIONS = 10
 DEFAULT_CV_FOLDS = 3
 
 Factory = Callable[[int], BaseEstimator]
@@ -45,9 +47,11 @@ ESTIMATORS: dict[tuple[str, TaskType], Factory] = {
     ("LogisticRegression", TaskType.CLASSIFICATION): lambda seed: LogisticRegression(
         max_iter=1000, random_state=seed
     ),
-    ("RandomForest", TaskType.REGRESSION): lambda seed: RandomForestRegressor(random_state=seed),
+    ("RandomForest", TaskType.REGRESSION): lambda seed: RandomForestRegressor(
+        random_state=seed, n_estimators=100, max_depth=20
+    ),
     ("RandomForest", TaskType.CLASSIFICATION): lambda seed: RandomForestClassifier(
-        random_state=seed
+        random_state=seed, n_estimators=100, max_depth=20
     ),
 }
 
@@ -59,6 +63,11 @@ DEFAULT_SCORING: dict[TaskType, list[str]] = {
 
 # Short names so CV scores line up with the test metrics from `evaluate`.
 SCORE_NAMES = {"neg_mean_absolute_error": "mae", "neg_root_mean_squared_error": "rmse"}
+
+
+def _is_number(value: ParamValue) -> TypeGuard[int | float]:
+    """Return whether a parameter value is an integer or float, excluding booleans."""
+    return type(value) in {int, float}
 
 
 def _score_name(scorer: str) -> str:
@@ -108,6 +117,166 @@ def _prefixed_grid(
     if unknown:
         raise ValueError(f"Unknown parameters for {type(estimator).__name__}: {unknown}")
     return {f"{prefix}{k.removeprefix('model__')}": list(v) for k, v in param_grid.items()}
+
+
+def validate_param_grid(
+    estimator: str, task: TaskType, param_grid: dict[str, list[ParamValue]]
+) -> int:
+    """Validate planner supplied parameter names, values, and cost bounds.
+
+    Args:
+        estimator: Allow-listed model name.
+        task: Regression or classification.
+        param_grid: Unprefixed or pipeline-prefixed sklearn options.
+
+    Returns:
+        Number of grid combinations, with an empty grid counting as one fit.
+
+    Raises:
+        ValueError: If an option is unsupported, duplicated, empty, or too costly.
+    """
+    model = make_estimator(estimator, task)
+    _prefixed_grid(model, param_grid)
+    allowed_parameters = {
+        "Ridge": {"alpha", "fit_intercept", "positive", "solver", "tol", "max_iter"},
+        "Lasso": {"alpha", "fit_intercept", "positive", "selection", "tol", "max_iter"},
+        "LogisticRegression": {"C", "fit_intercept", "solver", "penalty", "tol", "max_iter"},
+        "RandomForest": {
+            "n_estimators",
+            "max_depth",
+            "min_samples_split",
+            "min_samples_leaf",
+            "max_features",
+            "max_leaf_nodes",
+            "bootstrap",
+            "max_samples",
+            "criterion",
+        },
+        "DummyRegressor": {"strategy", "quantile"},
+        "DummyClassifier": {"strategy", "constant"},
+    }[estimator]
+    normalized: dict[str, list[ParamValue]] = {}
+    for key, values in param_grid.items():
+        bare = key.removeprefix("model__")
+        if bare not in allowed_parameters:
+            raise ValueError(f"Parameter {bare!r} is not enabled for bounded {estimator} searches.")
+        if not values:
+            raise ValueError(f"Parameter {bare!r} has no candidate values.")
+        if len(values) > MAX_PARAM_COMBINATIONS:
+            raise ValueError(
+                f"Parameter {bare!r} has more than {MAX_PARAM_COMBINATIONS} candidate values."
+            )
+        if len(values) != len({repr(value) for value in values}):
+            raise ValueError(f"Parameter {bare!r} contains duplicate values.")
+        normalized[bare] = values
+
+        if estimator == "RandomForest":
+            valid = True
+            if bare == "n_estimators":
+                valid = all(type(v) is int and 1 <= v <= 500 for v in values)
+            elif bare == "max_depth":
+                valid = all(type(v) is int and 1 <= v <= 40 for v in values)
+            elif bare in {"min_samples_split", "min_samples_leaf"}:
+                minimum = 2 if bare == "min_samples_split" else 1
+                valid = all(
+                    (type(v) is int and minimum <= v <= 100)
+                    or (
+                        _is_number(v)
+                        and type(v) is float
+                        and 0 < v <= (1 if bare == "min_samples_split" else 0.5)
+                    )
+                    for v in values
+                )
+            elif bare == "max_features":
+                valid = all(
+                    v in {"sqrt", "log2"} or (_is_number(v) and 0 < float(v) <= 1) for v in values
+                )
+            if not valid:
+                raise ValueError(
+                    f"{estimator}.{bare} contains a value outside the supported bounds."
+                )
+        elif estimator in {"Ridge", "Lasso"} and bare == "alpha":
+            if not all(_is_number(v) and 0 < float(v) <= 1_000_000 for v in values):
+                raise ValueError(f"{estimator}.alpha values must be in (0, 1000000].")
+        elif estimator == "LogisticRegression":
+            if bare == "C" and not all(_is_number(v) and 0 < float(v) <= 10_000 for v in values):
+                raise ValueError("LogisticRegression.C values must be in (0, 10000].")
+            if bare == "max_iter" and not all(type(v) is int and 1 <= v <= 5000 for v in values):
+                raise ValueError("LogisticRegression.max_iter values must be between 1 and 5000.")
+            if bare == "solver" and not all(
+                v in {"lbfgs", "liblinear", "newton-cg", "newton-cholesky", "sag", "saga"}
+                for v in values
+            ):
+                raise ValueError("LogisticRegression.solver contains an unsupported value.")
+        elif estimator in {"Ridge", "Lasso"}:
+            if bare == "max_iter" and not all(
+                (v is None if estimator == "Ridge" else False)
+                or (type(v) is int and 1 <= v <= 5000)
+                for v in values
+            ):
+                raise ValueError(f"{estimator}.max_iter values must be between 1 and 5000.")
+            if bare == "tol" and not all(_is_number(v) and 0 < float(v) <= 1 for v in values):
+                raise ValueError(f"{estimator}.tol values must be in (0, 1].")
+            if bare == "solver" and not all(
+                v in {"auto", "svd", "cholesky", "lsqr", "sparse_cg", "sag", "saga", "lbfgs"}
+                for v in values
+            ):
+                raise ValueError("Ridge.solver contains an unsupported value.")
+            if bare == "selection" and not all(v in {"cyclic", "random"} for v in values):
+                raise ValueError("Lasso.selection supports cyclic or random.")
+        elif estimator == "RandomForest":
+            if bare == "max_leaf_nodes" and not all(
+                v is None or (type(v) is int and 2 <= v <= 1000) for v in values
+            ):
+                raise ValueError(
+                    "RandomForest.max_leaf_nodes values must be None or between 2 and 1000."
+                )
+            if bare == "bootstrap" and not all(type(v) is bool for v in values):
+                raise ValueError("RandomForest.bootstrap values must be boolean.")
+            if bare == "max_samples" and not all(
+                v is None or (_is_number(v) and 0 < float(v) <= 1) for v in values
+            ):
+                raise ValueError("RandomForest.max_samples values must be None or in (0, 1].")
+            if bare == "criterion":
+                choices = (
+                    {"squared_error", "absolute_error", "friedman_mse"}
+                    if task is TaskType.REGRESSION
+                    else {"gini", "entropy", "log_loss"}
+                )
+                if not all(v in choices for v in values):
+                    raise ValueError("RandomForest.criterion contains a task-incompatible value.")
+        if bare in {"fit_intercept", "positive", "bootstrap"} and not all(
+            type(v) is bool for v in values
+        ):
+            raise ValueError(f"{estimator}.{bare} values must be boolean.")
+        if (
+            estimator == "LogisticRegression"
+            and bare == "penalty"
+            and not all(v in {None, "l1", "l2"} for v in values)
+        ):
+            raise ValueError("LogisticRegression.penalty supports only l1, l2, or None.")
+    n_combinations = len(ParameterGrid(normalized))
+    if n_combinations > MAX_PARAM_COMBINATIONS:
+        raise ValueError(
+            f"Grid has {n_combinations} combinations; the budget is {MAX_PARAM_COMBINATIONS}."
+        )
+    for combo in ParameterGrid(normalized):
+        if estimator == "LogisticRegression":
+            solver = combo.get("solver", "lbfgs")
+            penalty = combo.get("penalty", "l2")
+            compatible = penalty != "l1" or solver in {"liblinear", "saga"}
+            compatible = compatible and not (penalty is None and solver == "liblinear")
+            if not compatible:
+                raise ValueError(
+                    "LogisticRegression penalty and solver combination is unsupported."
+                )
+        elif estimator == "Ridge":
+            if combo.get("solver", "auto") == "lbfgs" and not combo.get("positive", False):
+                raise ValueError("Ridge solver='lbfgs' requires positive=True.")
+        elif estimator == "RandomForest":
+            if combo.get("max_samples") is not None and not combo.get("bootstrap", True):
+                raise ValueError("RandomForest max_samples requires bootstrap=True.")
+    return n_combinations
 
 
 def _with_target_transform(
@@ -175,6 +344,7 @@ def search_and_fit(
     scoring: list[str] | None = None,
     max_combinations: int = MAX_PARAM_COMBINATIONS,
     target_transform: TargetTransform = "none",
+    cv_strategy: str | None = None,
 ) -> FittedModel:
     """Grid-search preprocessing + estimator together, then refit on all training rows.
 
@@ -198,6 +368,7 @@ def search_and_fit(
         max_combinations: Search budget (NFR-009).
         target_transform: `"none"` or `"log1p"` (regression only), usually
             `PreprocessingConfig.target_transform`.
+        cv_strategy: `"KFold"` or `"StratifiedKFold"`; None follows the split policy.
 
     Returns:
         The refit pipeline and a `FitResult` with the best parameters and per-fold
@@ -210,8 +381,12 @@ def search_and_fit(
     """
     task = split.summary.task_type
     seed = split.summary.random_state
-    if cv_folds < 2:
-        raise ValueError(f"cv_folds must be at least 2, got {cv_folds}")
+    if not 2 <= cv_folds <= 5:
+        raise ValueError(f"cv_folds must be between 2 and 5, got {cv_folds}")
+    if max_combinations > MAX_PARAM_COMBINATIONS:
+        raise ValueError(
+            f"max_combinations cannot exceed {MAX_PARAM_COMBINATIONS}, got {max_combinations}."
+        )
     base_model = make_estimator(estimator, task, seed)
     model = _with_target_transform(base_model, target_transform, split)
     # GridSearchCV addresses parameters by path through the pipeline. Plain:
@@ -224,15 +399,38 @@ def search_and_fit(
     prefix = "model__" if model is base_model else "model__regressor__"
     # Validate keys against the bare estimator, which is where they really live.
     grid = _prefixed_grid(base_model, param_grid or {}, prefix)
-    n_combinations = len(ParameterGrid(grid))
+    n_combinations = validate_param_grid(estimator, task, param_grid or {})
+    max_features_values = (param_grid or {}).get(
+        "max_features", (param_grid or {}).get("model__max_features", [])
+    )
+    if any(type(value) is int and value > split.X_train.shape[1] for value in max_features_values):
+        raise ValueError(
+            f"RandomForest.max_features exceeds the {split.X_train.shape[1]} available features."
+        )
     if n_combinations > max_combinations:
         raise ValueError(
             f"Grid has {n_combinations} combinations; the budget is {max_combinations}."
         )
     scorers = list(scoring or DEFAULT_SCORING[task])
+    for scorer in scorers:
+        try:
+            get_scorer(scorer)
+        except ValueError as exc:
+            raise ValueError(f"Unsupported sklearn scoring metric {scorer!r}.") from exc
 
+    strategies = {"KFold": KFold, "StratifiedKFold": StratifiedKFold}
+    if cv_strategy is not None and cv_strategy not in strategies:
+        raise ValueError(f"Unsupported CV strategy {cv_strategy!r}; use KFold or StratifiedKFold.")
     stratified = task is TaskType.CLASSIFICATION and split.summary.stratified
-    splitter = StratifiedKFold if stratified else KFold
+    splitter = (
+        strategies[cv_strategy] if cv_strategy else (StratifiedKFold if stratified else KFold)
+    )
+    if splitter is StratifiedKFold and task is not TaskType.CLASSIFICATION:
+        raise ValueError("StratifiedKFold only applies to classification.")
+    if splitter is StratifiedKFold and int(split.y_train.value_counts().min()) < cv_folds:
+        raise ValueError(
+            f"StratifiedKFold with {cv_folds} folds needs at least {cv_folds} rows per class."
+        )
     cv = splitter(n_splits=cv_folds, shuffle=True, random_state=seed)
     pipeline = Pipeline([("prep", clone(preprocessor)), ("model", model)])
     search = GridSearchCV(

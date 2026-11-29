@@ -52,6 +52,12 @@ def test_cars_fixture_completes_and_writes_artifacts(cars_csv, tmp_path):
     final = result.summary["final_answer"]
     assert final["best_model"] == result.summary["selection"]["estimator"]
     assert final["text"] in report
+    execution = result.summary["execution"]
+    assert execution["charged_combinations"] == execution["planned_combinations"]
+    assert execution["charged_cv_fits"] == execution["charged_combinations"] * execution["cv_folds"]
+    assert execution["charged_refits"] == execution["searches_started"]
+    assert execution["completed_combinations"] == execution["charged_combinations"]
+    assert execution["completed_refits"] == execution["searches_succeeded"]
 
 
 def test_manifest_hashes_the_input(cars_csv, tmp_path):
@@ -60,6 +66,141 @@ def test_manifest_hashes_the_input(cars_csv, tmp_path):
     manifest = json.loads((result.run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["sha256"] == hashlib.sha256(cars_csv.read_bytes()).hexdigest()
     assert (manifest["n_rows"], manifest["n_columns"]) == (60, 6)
+
+
+def test_csv_at_configured_file_row_and_column_limits_is_accepted(cars_csv, tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "MAX_DATASET_BYTES", cars_csv.stat().st_size)
+    monkeypatch.setattr(harness, "MAX_DATASET_ROWS", 60)
+    monkeypatch.setattr(harness, "MAX_DATASET_COLUMNS", 6)
+    result = _run(tmp_path, cars_csv, target="price")
+    assert result.status == "completed", result.summary.get("message")
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "limit", "message"),
+    [
+        ("MAX_DATASET_BYTES", 1, "bytes; the limit is"),
+        ("MAX_DATASET_ROWS", 59, "more than 59 rows"),
+        ("MAX_DATASET_COLUMNS", 5, "has 6 columns"),
+    ],
+)
+def test_local_csv_over_configured_input_limits_is_rejected_before_profile(
+    cars_csv, tmp_path, monkeypatch, limit_name, limit, message
+):
+    monkeypatch.setattr(harness, limit_name, limit)
+    result = _run(tmp_path, cars_csv, target="price")
+    assert result.status == "failed"
+    assert result.summary["failure_class"] == "input"
+    assert message in result.summary["message"]
+    assert "profile" not in result.summary
+
+
+def test_kaggle_csv_over_size_limit_is_rejected_before_profile(cars_csv, tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "MAX_DATASET_BYTES", 1)
+
+    def download(ref, folder):
+        assert ref == "owner/cars"
+        (folder / "cars.csv").write_bytes(cars_csv.read_bytes())
+
+    result = harness.run(
+        RunConfig(dataset="owner/cars", target="price"),
+        tmp_path / "runs",
+        "large-kaggle",
+        downloader=download,
+    )
+    assert result.status == "failed"
+    assert result.summary["failure_class"] == "input"
+    assert "bytes; the limit is" in result.summary["message"]
+    assert "profile" not in result.summary
+
+
+def test_kaggle_csv_at_size_limit_is_accepted(cars_csv, tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "MAX_DATASET_BYTES", cars_csv.stat().st_size)
+
+    def download(ref, folder):
+        (folder / "cars.csv").write_bytes(cars_csv.read_bytes())
+
+    result = harness.run(
+        RunConfig(dataset="owner/cars", target="price"),
+        tmp_path / "runs",
+        "limit-kaggle",
+        downloader=download,
+    )
+    assert result.status == "completed", result.summary.get("message")
+
+
+def test_plan_feature_exclusions_reach_the_split_and_report(tmp_path, monkeypatch):
+    rng = np.random.default_rng(12)
+    x = rng.normal(size=80)
+    df = pd.DataFrame({"x": x, "omit_me": rng.normal(size=80), "y": 4 * x})
+    path = _csv(tmp_path, df)
+    original = harness.generate_plan
+    original_search = harness.search_and_fit
+    received = []
+
+    def exclude_feature(profile, config):
+        plan = original(profile, config)
+        plan.framing.excluded_columns = ["omit_me"]
+        plan.cv.scoring = ["neg_root_mean_squared_error", "neg_mean_absolute_error", "r2"]
+        return plan
+
+    def capture_search(split, preprocessor, estimator, param_grid=None, **kwargs):
+        received.append((estimator, param_grid, kwargs.get("cv_strategy"), kwargs.get("scoring")))
+        return original_search(split, preprocessor, estimator, param_grid, **kwargs)
+
+    monkeypatch.setattr(harness, "generate_plan", exclude_feature)
+    monkeypatch.setattr(harness, "search_and_fit", capture_search)
+    result = _run(tmp_path, path, target="y")
+    assert result.status == "completed", result.summary.get("message")
+    assert result.summary["split"]["feature_columns"] == ["x"]
+    assert result.summary["execution"]["excluded_columns"] == ["omit_me"]
+    assert (
+        "Ridge",
+        {"alpha": [0.1, 1.0, 10.0]},
+        "KFold",
+        ["neg_root_mean_squared_error", "neg_mean_absolute_error", "r2"],
+    ) in received
+    assert result.summary["selection"]["metric"] == "rmse"
+    with JsonlRunStore(tmp_path / "runs") as store:
+        fit_payloads = [
+            stored.event.payload
+            for stored in store.read("r1")
+            if stored.event.kind == "tool_call"
+            and stored.event.payload.get("tool") == "search_and_fit"
+        ]
+    candidate_scores = {
+        payload["estimator"]: payload["cv_scores"]["rmse"]["mean"]
+        for payload in fit_payloads
+        if payload["estimator"] != "DummyRegressor"
+    }
+    assert result.summary["selection"]["estimator"] == min(
+        candidate_scores, key=candidate_scores.get
+    )
+    assert "omit_me" in (result.run_dir / "report.md").read_text(encoding="utf-8")
+
+
+def test_plan_over_total_budget_never_starts_a_search(tmp_path, monkeypatch):
+    rng = np.random.default_rng(13)
+    x = rng.normal(size=100)
+    path = _csv(tmp_path, pd.DataFrame({"x": x, "y": x * 2}))
+    original = harness.generate_plan
+
+    def oversized(profile, config):
+        plan = original(profile, config)
+        plan.candidates[0].param_grid = {"alpha": [0.1 * i for i in range(1, 11)]}
+        return plan
+
+    def no_search(*args, **kwargs):
+        raise AssertionError("invalid plans must be rejected before fitting")
+
+    monkeypatch.setattr(harness, "generate_plan", oversized)
+    monkeypatch.setattr(harness, "search_and_fit", no_search)
+    result = _run(tmp_path, path, target="y")
+    assert result.status == "rejected"
+    assert any(
+        review["gate"] == "plan" and review["decision"] == "revise"
+        for review in result.summary["reviews"]
+    )
 
 
 def test_events_and_snapshot_go_through_the_run_store(cars_csv, tmp_path):
@@ -178,6 +319,10 @@ def test_no_candidate_qualifies_before_final_evaluation(tmp_path, monkeypatch):
     assert [row["model"] for row in result.summary["results"]] == ["DummyRegressor"]
     assert result.summary["stages"].count("plan") == 1
     assert result.summary["stages"].count("evaluate") == 1
+    usage = result.summary["execution"]
+    assert usage["searches_started"] > usage["searches_succeeded"]
+    assert usage["charged_combinations"] > usage["completed_combinations"]
+    assert usage["charged_refits"] == usage["searches_started"]
 
 
 def test_bad_input_is_an_input_failure(tmp_path):

@@ -59,7 +59,7 @@ def test_main_runs_gemini_offline_with_mocked_response(
         n_rows=48,
     )
     proposal = offline_plan(profile, RunConfig(dataset=str(cars_csv)))
-    proposal.cv.scoring = ["r2"]
+    proposal.cv.scoring = ["neg_root_mean_squared_error", "neg_mean_absolute_error", "r2"]
     invalid = proposal.model_copy(update={"baseline": "DummyClassifier"})
     replies = [invalid, proposal] if runner == "graph" else [proposal]
     prompts = []
@@ -94,7 +94,7 @@ def test_main_runs_gemini_offline_with_mocked_response(
     summary = json.loads(state_file.with_name("summary.json").read_text(encoding="utf-8"))
     assert summary["provider"] == "gemini"
     assert summary["planner_model"] == expected_model
-    assert summary["plan"]["scoring"][0] == "neg_mean_absolute_error"
+    assert summary["plan"]["scoring"][0] == "neg_root_mean_squared_error"
 
 
 def test_main_reports_missing_gemini_key(cars_csv, tmp_path, capsys, monkeypatch):

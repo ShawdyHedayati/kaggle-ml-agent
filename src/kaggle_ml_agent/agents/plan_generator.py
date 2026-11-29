@@ -165,7 +165,7 @@ def _candidates_for(task: TaskType) -> list[CandidateModel]:
 
     forest = CandidateModel(
         estimator="RandomForest",
-        param_grid={"n_estimators": [100, 200], "max_depth": [10, None]},
+        param_grid={"n_estimators": [100, 200], "max_depth": [10, 20]},
         interpretability="Medium, feature importances but no coefficients",
         expected_training_cost="Medium",
         assumptions="None about the functional form",

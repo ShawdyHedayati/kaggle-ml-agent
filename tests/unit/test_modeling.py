@@ -79,12 +79,8 @@ def test_real_model_beats_baseline():
 
 def test_search_is_reproducible():
     split = _regression_split()
-    a = search_and_fit(
-        split, _pre(), "RandomForest", {"n_estimators": [20], "max_depth": [3, None]}
-    )
-    b = search_and_fit(
-        split, _pre(), "RandomForest", {"n_estimators": [20], "max_depth": [3, None]}
-    )
+    a = search_and_fit(split, _pre(), "RandomForest", {"n_estimators": [20], "max_depth": [3, 20]})
+    b = search_and_fit(split, _pre(), "RandomForest", {"n_estimators": [20], "max_depth": [3, 20]})
 
     assert a.result.cv_scores == b.result.cv_scores
     assert a.result.best_params == b.result.best_params
@@ -109,9 +105,9 @@ def test_preprocessing_is_fit_on_training_rows_only():
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
-        ({"param_grid": {"alpha": list(range(11))}}, "budget is 10"),
+        ({"param_grid": {"alpha": list(range(11))}}, "more than 10 candidate values"),
         ({"param_grid": {"not_a_param": [1]}}, "Unknown parameters"),
-        ({"cv_folds": 1}, "at least 2"),
+        ({"cv_folds": 1}, "between 2 and 5"),
     ],
 )
 def test_search_rejects_out_of_bounds_requests(kwargs, message):
@@ -123,6 +119,50 @@ def test_model_prefix_is_accepted():
     fitted = search_and_fit(_regression_split(), _pre(), "Ridge", {"model__alpha": [1.0]})
 
     assert fitted.result.best_params == {"alpha": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("estimator", "grid", "message"),
+    [
+        ("RandomForest", {"n_estimators": [10_000]}, "supported bounds"),
+        ("RandomForest", {"n_estimators": [10, 10]}, "duplicate values"),
+        ("Ridge", {"alpha": []}, "no candidate values"),
+        ("Ridge", {"alpha": [0]}, "must be in"),
+    ],
+)
+def test_resource_heavy_or_invalid_parameters_are_rejected_before_search(
+    estimator, grid, message, monkeypatch
+):
+    from kaggle_ml_agent.ml_tools import modeling
+
+    def no_fit(*args, **kwargs):
+        raise AssertionError("GridSearchCV must not be constructed for an invalid grid")
+
+    monkeypatch.setattr(modeling, "GridSearchCV", no_fit)
+    with pytest.raises(ValueError, match=message):
+        search_and_fit(_regression_split(), _pre(), estimator, grid)
+
+
+def test_stratified_fold_count_is_checked_before_grid_search(monkeypatch):
+    from kaggle_ml_agent.ml_tools import modeling
+
+    df = pd.DataFrame({"x": range(20), "y": ["major"] * 18 + ["minor"] * 2})
+    framing = TaskInference(
+        task_type=TaskType.CLASSIFICATION,
+        target_column="y",
+        needs_confirmation=False,
+        reason="test",
+        numeric_columns=["x"],
+        categorical_columns=[],
+    )
+    split = split_data(df, framing)
+
+    def no_fit(*args, **kwargs):
+        raise AssertionError("invalid class counts must fail before constructing a search")
+
+    monkeypatch.setattr(modeling, "GridSearchCV", no_fit)
+    with pytest.raises(ValueError, match="needs at least 3 rows per class"):
+        search_and_fit(split, build_preprocessor(["x"], []), "LogisticRegression", cv_folds=3)
 
 
 def _skewed_split(n=150):

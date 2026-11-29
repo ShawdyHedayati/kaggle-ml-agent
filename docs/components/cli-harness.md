@@ -114,11 +114,18 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 5. `review_plan`: plan gate, then pre-execution gate. In the linear runner, a non-accept
    decision ends the run as `rejected`. The graph runner can send a revision back to
    the planner with the accumulated gate feedback.
-6. `prepare_and_search`: `build_preprocessor` with the plan's options, `split_data` with
-   the plan's seed and test size, then `search_and_fit` for the baseline and each
-   candidate with the plan's folds, scoring and grid. A candidate Area C can't fit yet
+6. `prepare_and_search`: `build_preprocessor` with the plan's options and exclusions,
+   `split_data` with the validated seed and test size, then `search_and_fit` for the
+   baseline and each candidate with the plan's folds, deterministic scoring and grid.
+   Unsupported split/search methods, invalid or costly parameter options, and a run-wide
+   grid over 10 combinations are rejected at the plan gate before fitting. A candidate
+   Area C can't fit yet
    (for example LightGBM) is skipped with a warning and passed to the outcome gate as an
-   error. A regression target with skew above `SKEW_WARNING` (1.0) and no value at or
+   error. The accepted feature exclusions appear in `split.feature_columns` and are
+   applied to the fitted preprocessor. The report records the split, folds, search
+   method, charged combinations, CV fits, refits, and started/succeeded searches. Failed
+   search attempts are charged their full planned grid workload. A regression target
+   with skew above `SKEW_WARNING` (1.0) and no value at or
    below -1 is fit on `log1p(target)` (`target_transform="log1p"`); metrics stay on the
    original scale. The choice is a `decision` event and `summary.json`'s
    `target_transform`.
@@ -134,7 +141,7 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 | Value | What happens |
 | -- | -- |
 | An existing `.csv` path | Used as is. Checked first, so a local file never goes to Kaggle. |
-| `owner/dataset` | Downloaded and unzipped to `<root>/datasets/owner/dataset/`. One CSV inside: used. Several: `needs_input`, listing them. |
+| `owner/dataset` | Downloaded, checked, then unzipped to `<root>/datasets/owner/dataset/`. One CSV inside: used. Several: `needs_input`, listing them. |
 | `owner/dataset/file.csv`, `owner/dataset/sub/file.csv` | Same download, then that CSV, by its path inside the dataset or by file name. The same name in two folders asks for the path (`needs_input`). |
 | `https://www.kaggle.com/datasets/owner/dataset` | Same as `owner/dataset`. |
 | A `.csv` path that doesn't exist | `input` failure; not sent to Kaggle. |
@@ -142,6 +149,14 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 
 A finished download gets a `.complete` marker and is reused, not downloaded again. A
 folder without the marker (an interrupted download) is deleted and downloaded again.
+
+The input envelope is 50 MB (50,000,000 bytes) per CSV, 50,000 data rows, and 500 columns. Local and
+cached CSV byte sizes are checked before hashing or loading; a streaming CSV preflight
+checks row and column counts before pandas materializes the frame. Kaggle archives are
+downloaded as zip files, and the compressed and total expanded sizes are checked before
+extraction. The Kaggle API has no download-byte limit, so the compressed transfer itself
+cannot be stopped at the limit; an oversized archive is rejected before extraction.
+`summary.json` and `report.md` include the accepted split and budget accounting.
 
 Credentials: the Kaggle API finds them itself, from `kaggle auth login`,
 `~/.kaggle/access_token`, `KAGGLE_API_TOKEN`, the older `~/.kaggle/kaggle.json`, or
@@ -244,7 +259,8 @@ scikit-learn datasets offline and prints one line each.
 - Kaggle competitions (`kaggle.com/competitions/...`) aren't supported, only datasets.
 - The cache doesn't notice a newer version of a Kaggle dataset; delete
   `<root>/datasets/owner/dataset/` to download again.
-- No size limit on downloads yet, so check a dataset's size on Kaggle before using it.
+- The Kaggle API transfer itself has no byte cap; the completed archive is rejected
+  before extraction if it exceeds the cache or expanded-size limit.
 - The real Kaggle download is not tested in CI, because CI has no token or network.
 - The CLI returns a configuration error for `ollama`, `anthropic`, and `litellm`.
 - `RunConfig.state_file` in `agents/models.py` still defaults to the old
@@ -256,6 +272,8 @@ scikit-learn datasets offline and prints one line each.
 ## Changelog
 - 2026-11-26: assign rows before feature profiling; development CV locks the final
   winner, and final evaluation cannot trigger another plan (ADR 0006)
+- 2026-11-27: apply validated feature exclusions and record effective split and
+  run-wide search charges; enforce CSV and Kaggle archive limits (ADR 0007)
 - 2026-09-29: scaffold created
 - 2026-10-28: `--state-file` now names a run in the store (`<root>/<run_id>/scratchpad.json`) instead of a bare `WorkflowState` file; default changed to "new run"; component doc filled in
 - 2026-11-17: harness with a linear runner, input manifest, `summary.json` / `report.md`,

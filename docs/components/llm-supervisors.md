@@ -47,7 +47,8 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 The schema bounds what a plan can contain, so out-of-range values fail validation:
 - Estimators: `Ridge`, `Lasso`, `RandomForest`, `LightGBM`, `LogisticRegression`.
 - Baseline: `DummyRegressor` or `DummyClassifier`.
-- CV: `KFold`, `StratifiedKFold`, or `GroupKFold`; `n_splits` is 3 or 5;
+- CV: `KFold` or `StratifiedKFold`; `GroupKFold` is rejected because no group column
+  is part of the plan. `n_splits` is 3 or 5;
   `max_param_combinations` is at most 10.
 - Each candidate records interpretability, cost, assumptions, and scaling/outlier
   sensitivity (FR-006). The scaling decision carries a reason (FR-010).
@@ -77,8 +78,8 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
 - Provider errors go through `with_backoff`: 408, 429 and 5xx responses and connection
   errors are retried after 1s, 2s, then 4s. Any other HTTP error fails straight away.
 - The plan is a proposal. It still goes through `review_plan` like an offline plan.
-  The harness applies the deterministic CV scoring policy to the Gemini proposal
-  before review.
+  Accepted scoring is passed to sklearn unchanged; unsupported or unsuitable metrics
+  are rejected by deterministic checks before fitting.
 - Winner selection converts each fit result to `DevelopmentReviewInput` and ranks only
   CV means. A missing development selection metric cannot fall back to test scores.
 
@@ -90,22 +91,28 @@ Deterministic checks, all collected before a verdict:
 3. If `is_imbalanced(profile)`: CV must be stratified and the split must be stratified.
    The line is `IMBALANCE_THRESHOLD` (0.20) for two classes, scaled to
    `0.20 * 2 / n_classes` for more, so 10 classes trips at 4%.
-4. Each candidate's grid size (product of value-list lengths) is within
-   `cv.max_param_combinations`.
-5. Scaling is on if any candidate is Ridge, Lasso, or LogisticRegression.
-6. `split.random_state` equals `config.seed`.
-7. Scoring fits the task: regression needs an MAE/MSE/RMSE metric and `r2`;
-   classification needs `accuracy` and an F1 variant. On imbalanced data the first
-   metric has to be an F1 variant or ROC-AUC. On classification the first metric also has
-   to be one Area C's `evaluate` reports (`COMPARABLE_METRICS`), since the outcome gate
-   compares on it.
-8. Each candidate is one Area C can fit, from `supported_candidates(task)`, which reads
+4. Search is `GridSearchCV`; `RandomizedSearchCV` and `GroupKFold` are rejected as not
+   implemented. Scoring must fit the task, class balance, and outcome-gate comparisons;
+   the accepted primary scorer is passed to sklearn unchanged.
+5. Candidate grids must use allowlisted parameter names and bounded values. Duplicate,
+   empty, overlarge, or resource-heavy options are rejected with evidence.
+6. Each candidate's grid size (product of value-list lengths) is within its cap, and the
+   baseline plus all candidate grids total no more than 10 combinations.
+7. `split.random_state` equals `config.seed`; the fixed 80/20 policy and task
+   stratification must also match.
+8. Plan target and task match deterministic task framing; feature exclusions must name
+   profiled features and are applied by the executor.
+9. Scaling is on if any candidate is Ridge, Lasso, or LogisticRegression.
+10. Each candidate is one Area C can fit, from `supported_candidates(task)`, which reads
    Kyle's `ESTIMATORS`. LightGBM isn't on it yet (#41). The planner prompt lists the
    same models.
 
 No findings: `ACCEPT`. Findings with `iteration + 1 < config.max_iterations`: `REVISE`.
 `max_iterations` counts plan attempts, the same as the graph.
 Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidence line.
+The executor records the actual split, CV settings, search counts, and fit-budget
+charges. A failed search consumes the full grid-by-fold reservation and its refits,
+even if sklearn stopped partway through the search.
 
 ### Pre-execution gate (`review_pre_execution`)
 - Reads only the header row, as `utf-8-sig` so a BOM from Excel doesn't end up in
@@ -230,3 +237,5 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-11-17: final answer gate and the offline summary
 - 2026-11-21: plan gate and prompt only allow models Area C can fit (#41); the revision
   budget counts plan attempts, like the graph
+- 2026-11-27: reject unsupported executor settings and enforce the combined fit budget
+  before execution (ADR 0007)
