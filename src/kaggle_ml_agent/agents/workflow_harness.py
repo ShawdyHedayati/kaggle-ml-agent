@@ -31,8 +31,11 @@ from __future__ import annotations
 import asyncio
 import csv
 import hashlib
+import importlib.metadata
 import json
 import os
+import platform
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -67,7 +70,7 @@ from kaggle_ml_agent.agents.supervisors import (
     review_pre_execution,
 )
 from kaggle_ml_agent.agents.supervisors import review_plan as plan_gate
-from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
+from kaggle_ml_agent.memory.jsonl_memory import SNAPSHOT_FILE, JsonlRunStore
 from kaggle_ml_agent.memory.repository import RunStore
 from kaggle_ml_agent.ml_tools.eda import (
     SKEW_WARNING,
@@ -110,6 +113,7 @@ MAX_DATASET_ROWS = 50_000
 MAX_DATASET_COLUMNS = 500
 SUMMARY_FILE = "summary.json"
 REPORT_FILE = "report.md"
+EVIDENCE_FILE = "evidence.json"
 
 # FR-023. What kind of problem stopped the run, so the user knows who has to act.
 FailureClass = Literal["input", "configuration", "model", "internal"]
@@ -296,7 +300,92 @@ def build_manifest(path: Path, source: str) -> dict[str, Any]:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
-    path.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
+    _write_text_atomic(path, json.dumps(data, indent=2, default=str) + "\n")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Replace a text artifact atomically after its contents are durable.
+
+    Args:
+        path: Final artifact path.
+        text: Complete UTF-8 content to publish.
+    """
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _build_evidence(ctx: RunContext, artifact_names: list[str]) -> dict[str, Any]:
+    """Build a provenance record after the listed run artifacts are final.
+
+    Args:
+        ctx: The finished run context.
+        artifact_names: Finalized files to bind by SHA-256.
+
+    Returns:
+        JSON-safe run provenance. The evidence file and append-only event log are
+        deliberately excluded from its own artifact digest map.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    lockfile = repo_root / "uv.lock"
+    try:
+        project_version = importlib.metadata.version("kaggle-ml-agent")
+    except importlib.metadata.PackageNotFoundError:
+        project_version = "unavailable"
+    input_info = ctx.summary.get("input", {})
+    execution = ctx.summary.get("execution", {})
+    results = ctx.summary.get("results", [])
+    try:
+        lock_digest = sha256_of(lockfile) if lockfile.is_file() else None
+    except OSError:
+        lock_digest = None
+    return {
+        "schema_version": 1,
+        "run_id": ctx.state.run_id,
+        "status": ctx.summary.get("status", "unavailable"),
+        "code_version": project_version,
+        "python_version": platform.python_version(),
+        "dependency_lock_sha256": lock_digest,
+        "input_sha256": input_info.get("sha256"),
+        "planner": {
+            "provider": ctx.config.provider,
+            "requested_model": ctx.summary.get("planner_model"),
+            "resolved_model_version": ctx.summary.get("planner_model_version", "unavailable"),
+            "calls": ctx.summary.get("planner_calls", []),
+        },
+        "reproducibility": {
+            "seed": ctx.config.seed,
+            "split": execution.get("split"),
+            "effective_plan": {
+                "plan": ctx.summary.get("plan"),
+                "selection": ctx.summary.get("selection"),
+                "execution": execution,
+            },
+        },
+        "development_metrics": {row["model"]: row.get("cv_mean", {}) for row in results},
+        "final_test_metrics": {row["model"]: row.get("test", {}) for row in results},
+        "artifacts": {
+            name: sha256_of(ctx.run_dir / name)
+            for name in artifact_names
+            if (ctx.run_dir / name).is_file()
+        },
+    }
 
 
 def _read_csv(path: Path) -> tuple[pd.DataFrame, str]:
@@ -477,6 +566,7 @@ async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
     if not api_key:
         raise StageError("configuration", "Set GEMINI_API_KEY in .env to use --provider gemini.")
     model_name = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-latest"
+    run_metadata: dict[str, str | None] = {}
     try:
         async with GoogleProvider(api_key=api_key) as provider:
             proposal = await agenerate_plan(
@@ -484,6 +574,7 @@ async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
                 ctx.config,
                 feedback=ctx.state.validation_critique_log,
                 model=GoogleModel(model_name, provider=provider),
+                run_metadata=run_metadata,
             )
     except ModelHTTPError as exc:
         status = exc.status_code
@@ -500,6 +591,11 @@ async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
     except UnexpectedModelBehavior as exc:
         raise StageError("model", "Gemini did not return a valid execution plan.") from exc
     ctx.summary["planner_model"] = model_name
+    resolved_version = run_metadata.get("resolved_model_version", "unavailable")
+    ctx.summary["planner_model_version"] = resolved_version
+    ctx.summary.setdefault("planner_calls", []).append(
+        {"requested_model": model_name, "resolved_model_version": resolved_version}
+    )
     return proposal
 
 
@@ -986,6 +1082,13 @@ def render_report(summary: dict[str, Any]) -> str:
             name = f"{row['model']} (baseline)" if row["is_baseline"] else row["model"]
             lines.append(f"| {name} | " + " | ".join(_fmt(row["test"][m]) for m in metrics) + " |")
         lines += [""]
+    if evidence_file := summary.get("evidence_file"):
+        lines += [
+            "## Reproducibility evidence",
+            f"- Verify the input and finalized artifact digests in `{evidence_file}`.",
+            "- The evidence file and append-only event log are not self-hashed.",
+            "",
+        ]
     for review in summary.get("reviews", []):
         lines += [f"## Gate: {review['gate']} ({review['decision']})"]
         lines += [f"- {e}" for e in review["evidence"]]
@@ -1061,14 +1164,23 @@ def run(
         except Exception as exc:
             # Anything unexpected is still recorded, as an internal failure (FR-023).
             state.outcome = RunOutcome.FAILED
-            message = f"{type(exc).__name__}: {exc}"
+            message = f"Unexpected {type(exc).__name__} during {state.current_stage}."
             ctx.summary.update(failure_class="internal", message=message)
             ctx.emit("warning", {"failure_class": "internal", "error": message})
         ctx.summary["status"] = status
         ctx.summary["stages"] = [h["stage"] for h in state.state_history]
         # Keep the paused node the graph saved, so resume knows where to restart.
         store.save_snapshot(state, store.load_pending(run_id))
+        ctx.summary["evidence_file"] = EVIDENCE_FILE
         _write_json(ctx.run_dir / SUMMARY_FILE, ctx.summary)
-        (ctx.run_dir / REPORT_FILE).write_text(render_report(ctx.summary), encoding="utf-8")
-        ctx.emit("artifact", {"files": [SUMMARY_FILE, REPORT_FILE]})
+        _write_text_atomic(ctx.run_dir / REPORT_FILE, render_report(ctx.summary))
+        evidence = _build_evidence(ctx, [MANIFEST_FILE, SUMMARY_FILE, REPORT_FILE, SNAPSHOT_FILE])
+        _write_json(ctx.run_dir / EVIDENCE_FILE, evidence)
+        ctx.emit(
+            "artifact",
+            {
+                "files": [SUMMARY_FILE, REPORT_FILE, EVIDENCE_FILE],
+                "evidence_sha256": sha256_of(ctx.run_dir / EVIDENCE_FILE),
+            },
+        )
     return RunResult(run_id=run_id, run_dir=ctx.run_dir, status=status, summary=ctx.summary)

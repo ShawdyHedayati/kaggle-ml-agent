@@ -42,7 +42,7 @@ def test_cars_fixture_completes_and_writes_artifacts(cars_csv, tmp_path):
     assert result.status == "completed", result.summary.get("reviews")
     assert result.exit_code == 0
     assert result.summary["stages"] == STAGES
-    for name in ("manifest.json", "summary.json", "report.md", "scratchpad.json"):
+    for name in ("manifest.json", "summary.json", "report.md", "scratchpad.json", "evidence.json"):
         assert (result.run_dir / name).exists()
     models = {row["model"] for row in result.summary["results"]}
     assert models == {"DummyRegressor", result.summary["selection"]["estimator"]}
@@ -66,6 +66,68 @@ def test_manifest_hashes_the_input(cars_csv, tmp_path):
     manifest = json.loads((result.run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["sha256"] == hashlib.sha256(cars_csv.read_bytes()).hexdigest()
     assert (manifest["n_rows"], manifest["n_columns"]) == (60, 6)
+
+
+def test_json_artifact_write_preserves_previous_file_on_replace_failure(tmp_path, monkeypatch):
+    path = tmp_path / "artifact.json"
+    path.write_text('{"previous": true}\n', encoding="utf-8")
+
+    def fail_replace(source, destination):
+        raise OSError("private filesystem detail")
+
+    monkeypatch.setattr(harness.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="private filesystem detail"):
+        harness._write_json(path, {"current": True})
+
+    assert path.read_text(encoding="utf-8") == '{"previous": true}\n'
+    assert list(tmp_path.glob(".artifact.json.*.tmp")) == []
+
+
+def test_evidence_binds_final_artifacts_and_records_metrics(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv, target="price")
+
+    evidence_path = result.run_dir / "evidence.json"
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["status"] == "completed"
+    assert evidence["input_sha256"] == result.summary["input"]["sha256"]
+    assert evidence["reproducibility"]["seed"] == result.summary["seed"]
+    assert evidence["development_metrics"]
+    assert evidence["final_test_metrics"]
+    assert evidence["planner"]["resolved_model_version"] == "unavailable"
+    for filename, digest in evidence["artifacts"].items():
+        assert digest == hashlib.sha256((result.run_dir / filename).read_bytes()).hexdigest()
+    with JsonlRunStore(tmp_path / "runs") as store:
+        artifact_events = [
+            stored.event.payload
+            for stored in store.read(result.run_id)
+            if stored.event.kind == "artifact"
+        ]
+    assert (
+        artifact_events[-1]["evidence_sha256"]
+        == hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    )
+    (result.run_dir / "report.md").write_text("changed", encoding="utf-8")
+    assert evidence["artifacts"]["report.md"] != harness.sha256_of(result.run_dir / "report.md")
+
+
+def test_rejected_run_keeps_evidence_and_artifact_digests(tmp_path):
+    rng = np.random.default_rng(9)
+    path = _csv(tmp_path, pd.DataFrame({"x": rng.normal(size=80), "noise": rng.normal(size=80)}))
+    result = _run(tmp_path, path, target="noise")
+
+    assert result.status == "rejected"
+    evidence = json.loads((result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "rejected"
+    assert {"manifest.json", "summary.json", "report.md", "scratchpad.json"} <= set(
+        evidence["artifacts"]
+    )
+
+
+def test_old_summary_renders_without_an_evidence_section():
+    report = harness.render_report({"run_id": "old-run", "status": "completed"})
+
+    assert "# Run old-run" in report
+    assert "Reproducibility evidence" not in report
 
 
 def test_csv_at_configured_file_row_and_column_limits_is_accepted(cars_csv, tmp_path, monkeypatch):
@@ -197,6 +259,11 @@ def test_plan_over_total_budget_never_starts_a_search(tmp_path, monkeypatch):
     monkeypatch.setattr(harness, "search_and_fit", no_search)
     result = _run(tmp_path, path, target="y")
     assert result.status == "rejected"
+    evidence = json.loads((result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "rejected"
+    assert evidence["development_metrics"] == {}
+    assert evidence["final_test_metrics"] == {}
+    assert evidence["input_sha256"] == result.summary["input"]["sha256"]
     assert any(
         review["gate"] == "plan" and review["decision"] == "revise"
         for review in result.summary["reviews"]
@@ -331,6 +398,11 @@ def test_bad_input_is_an_input_failure(tmp_path):
     assert result.status == "failed"
     assert result.summary["failure_class"] == "input"
     assert (result.run_dir / "report.md").exists()
+    evidence = json.loads((result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "failed"
+    assert evidence["input_sha256"] is None
+    assert "manifest.json" not in evidence["artifacts"]
+    assert {"summary.json", "report.md", "scratchpad.json"} <= set(evidence["artifacts"])
 
 
 def test_live_provider_is_a_configuration_failure(cars_csv, tmp_path):
@@ -341,14 +413,18 @@ def test_live_provider_is_a_configuration_failure(cars_csv, tmp_path):
 
 def test_unexpected_errors_are_recorded_as_internal(cars_csv, tmp_path, monkeypatch):
     def boom(*args, **kwargs):
-        raise RuntimeError("disk on fire")
+        raise RuntimeError("SENSITIVE-ERROR-9f0e")
 
     monkeypatch.setattr(harness, "profile_dataset", boom)
     result = _run(tmp_path, cars_csv, target="price")
 
     assert result.status == "failed"
     assert result.summary["failure_class"] == "internal"
-    assert "disk on fire" in result.summary["message"]
+    assert "RuntimeError" in result.summary["message"]
+    assert "SENSITIVE-ERROR-9f0e" not in json.dumps(result.summary)
+    assert "SENSITIVE-ERROR-9f0e" not in (result.run_dir / "report.md").read_text(encoding="utf-8")
+    event_bytes = (result.run_dir / "execution_memory.jsonl").read_bytes()
+    assert b"SENSITIVE-ERROR-9f0e" not in event_bytes
 
 
 def test_existing_run_is_not_overwritten(cars_csv, tmp_path):
@@ -359,10 +435,21 @@ def test_existing_run_is_not_overwritten(cars_csv, tmp_path):
 
 
 def test_runs_are_reproducible(cars_csv, tmp_path):
-    first = _run(tmp_path, cars_csv, "a", target="price").summary["results"]
-    second = _run(tmp_path, cars_csv, "b", target="price").summary["results"]
+    first_result = _run(tmp_path, cars_csv, "a", target="price")
+    second_result = _run(tmp_path, cars_csv, "b", target="price")
 
-    assert first == second
+    assert first_result.summary["results"] == second_result.summary["results"]
+    first = json.loads((first_result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    second = json.loads((second_result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert first["run_id"] != second["run_id"]
+    assert first["development_metrics"] == second["development_metrics"]
+    assert first["final_test_metrics"] == second["final_test_metrics"]
+    assert first["reproducibility"]["seed"] == second["reproducibility"]["seed"]
+    assert first["reproducibility"]["split"] == second["reproducibility"]["split"]
+    assert (
+        first["reproducibility"]["effective_plan"]["selection"]
+        == second["reproducibility"]["effective_plan"]["selection"]
+    )
 
 
 @pytest.mark.parametrize("runner", ["linear", "graph"])

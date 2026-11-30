@@ -57,6 +57,15 @@ asks for a revision. A final outcome review is terminal and cannot replan from t
 metrics.
 Use `mise run demo` for an offline run.
 
+## Run evidence
+
+Every run writes a manifest, event log, state snapshot, summary, report, and
+`evidence.json`. The evidence file records the input and dependency lock digests,
+runtime and planner versions, effective settings, development and final metrics,
+and SHA-256 hashes for finalized run artifacts. See the
+[artifact verification guide](docs/components/cli-harness.md#artifacts-fr-021)
+for the digest scope and a sample excerpt.
+
 ## Layout
 
 ```

@@ -174,8 +174,47 @@ that into a `configuration` failure with a report, not a crash.
     manifest.json            input file, size, SHA-256 (FR-002)
     summary.json             input, profile, task, plan, results, gate reviews, status
     report.md                the same, for people
+    evidence.json            versions, effective plan, metrics, and artifact digests
 ```
-`summary.json` and `report.md` are written for every outcome, including failures.
+`summary.json`, `report.md`, and `evidence.json` are written for every outcome,
+including failures. `evidence.json` records the installed project version, Python
+version, `uv.lock` digest when available, input digest, seed and effective split,
+effective plan and execution, development CV metrics, final test metrics, requested
+planner model, and hashes for `manifest.json`, `summary.json`, `report.md`, and
+`scratchpad.json` that exist. The provider's resolved model version is recorded when
+the provider exposes it; otherwise it is explicitly `unavailable`.
+
+The evidence file does not hash itself or `execution_memory.jsonl`: the event log is
+append-only and records the evidence file's digest in its final artifact event.
+Verify a bound file by recomputing SHA-256 and comparing it with `evidence.json`'s
+`artifacts` entry. A redacted excerpt is:
+
+```json
+{
+  "schema_version": 1,
+  "code_version": "0.1.0",
+  "dependency_lock_sha256": "<sha256>",
+  "input_sha256": "<sha256>",
+  "planner": {
+    "provider": "none",
+    "requested_model": null,
+    "resolved_model_version": "unavailable"
+  },
+  "artifacts": {
+    "manifest.json": "<sha256>",
+    "summary.json": "<sha256>",
+    "report.md": "<sha256>",
+    "scratchpad.json": "<sha256>"
+  }
+}
+```
+
+The manifest, summary, evidence file, and report are written through same-directory
+temporary files and atomically replaced. The snapshot uses the run store's atomic
+writer, and the event log remains append-only. Unexpected internal errors record the
+exception class and stage without copying exception text into summaries, reports, or
+events; this prevents provider or library errors from echoing credentials or private
+values into run output.
 
 ### Exit codes and failure classes (FR-023)
 | Status | Exit code | When |
@@ -190,7 +229,7 @@ that into a `configuration` failure with a report, not a crash.
 | `input` | The data or `--dataset` (missing file, unreadable CSV, unknown Kaggle dataset, unusable target) |
 | `configuration` | The setup or flags (missing credentials, unavailable Gemini model, unsupported provider, run already exists) |
 | `model` | Gemini could not return a valid plan, or the baseline couldn't be fitted |
-| `internal` | Anything unexpected; a bug for us |
+| `internal` | Anything unexpected; the report and event record the stage and exception class without exception text |
 
 ## Failure modes
 | What goes wrong | How it is detected | What the caller sees |
@@ -294,3 +333,6 @@ scikit-learn datasets offline and prints one line each.
 - 2026-11-23: review on #45: Kaggle URLs with `.` or `..` segments aren't refs, and
   `resolve` never deletes a folder outside the dataset cache
 - 2026-11-23: `report.md` says when the target was fit on `log1p`
+- 2026-11-30: add `evidence.json` with run provenance and finalized artifact digests (ADR 0008)
+- 2026-11-30: atomically replace text artifacts and redact unexpected exception text
+  from run output
