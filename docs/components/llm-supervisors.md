@@ -34,6 +34,8 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary for all providers. Call it after the outcome gate accepts. |
 | `review_final_answer` | `(summary, candidates, baseline, plan, outcome, config, iteration=0) -> SupervisorReview` | Final answer gate (FR-6.1 gate 4). |
 | `GATES` | `tuple[str, ...]` | `plan`, `pre_execution`, `outcome`, `final_answer`. |
+| `planner_comparison.compare` | `(datasets, modes, runs_root, *, live, repeats=1, seed=42, run_fn=run) -> list[CaseResult]` | Runs each dataset in each planner mode through the graph runner and returns one row per case. See [planner comparison](../planner-comparison.md). |
+| `planner_comparison.main` | `(argv=None, run_fn=run) -> int` | `mise run compare-planners`. Writes `results.csv` and `results.md`. |
 
 ## Inputs and outputs
 - Consumes `RunConfig`, `TaskType` from `agents/models.py`, `ProfileInput`, and
@@ -205,6 +207,10 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   both directions) and the pre-execution gate cases, including a CSV with a BOM.
 - `tests/unit/test_outcome_gate.py`: each outcome-gate check, terminal rejection, and a
   report shaped like Area C's `EvaluationReport`.
+- `tests/unit/test_planner_comparison.py`: the comparison driver with a fake runner: same
+  data, seed and runner for every mode, skipped/rejected/failed/crashed cases all kept,
+  metric direction, undefined metrics, ordering, bad limits, and an offline run of the real
+  harness that never reaches Gemini even with a key set.
 - `tests/unit/test_live_planner.py`: the live planner against pydantic-ai's
   `FunctionModel`: parsing, feedback in the prompt, schema retries, backoff timing, no
   retry on a 400, and `provider="none"` never calling the model.
@@ -218,6 +224,8 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   train scores yet.
 - Final test evidence may produce a terminal rejection. It cannot be sent back to an
   LLM planner or used for another fit (ADR 0006).
+- The planner comparison holds the data, seed, holdout and fit budget fixed, but the CV
+  fold count is part of each plan, so it's recorded per run instead of forced.
 - `ProfileInput` stays the planner's own input. `profile_input_from` builds it from Area C's
   `DatasetProfile` and `TaskInference` (ADR 0003).
 
@@ -239,3 +247,4 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   budget counts plan attempts, like the graph
 - 2026-11-27: reject unsupported executor settings and enforce the combined fit budget
   before execution (ADR 0007)
+- 2026-12-05: controlled planner comparison, rule-based vs. Gemini (sponsor plan step 4)

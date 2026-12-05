@@ -36,6 +36,10 @@ run = "uv run python agent_cli.py --dataset tests/fixtures/cars_small.csv --targ
 description = "Offline runs on the car fixture plus four scikit-learn datasets, one line each"
 run = "uv run python scripts/demo_datasets.py"
 
+[tasks.compare-planners]
+description = "Rule-based vs. Gemini planner on the same data and budget (Gemini skipped offline)"
+run = "uv run python -m kaggle_ml_agent.planner_comparison"
+
 [tasks.check]
 description = "Everything CI runs. Do this before opening a PR."
 depends = ["lint", "test"]
