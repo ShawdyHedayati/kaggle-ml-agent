@@ -63,6 +63,7 @@ What happened, in order (every step is in `report.md` and the event log):
 | `mise run fmt` | Auto-fix lint and formatting |
 | `mise run test` | Offline unit + integration tests with coverage |
 | `mise run demo` | Offline end-to-end demo |
+| `mise run demo-graph` | Same demo through the graph runner (the acceptance run) |
 | `mise run demo-datasets` | Same pipeline on five datasets, one line each |
 | `mise run compare-planners` | Rule-based vs. Gemini planner on the same data and budget. Add `-- --live` to run Gemini. See [docs/planner-comparison.md](docs/planner-comparison.md). |
 | `mise run check` | Everything CI runs. Run before every PR. |
@@ -141,6 +142,7 @@ experiments/              scratch space for spikes (never imported by src/)
 
 0. [docs/onboarding.md](docs/onboarding.md): first-day setup and your first PR
 1. [docs/PLAN.md](docs/PLAN.md): plan of attack, ownership, milestones, and Future work
+   ([docs/acceptance.md](docs/acceptance.md): runbook, requirements matrix, demo script)
 2. [docs/scope.md](docs/scope.md): what's Must / Should / Could, and how we pivot ([change process](docs/process/change-management.md))
 3. [CONTRIBUTING.md](CONTRIBUTING.md): branching, commits, PRs, reviews
 4. [docs/standards/documentation.md](docs/standards/documentation.md): what must be documented
