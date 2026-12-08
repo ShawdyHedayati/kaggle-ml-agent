@@ -146,4 +146,6 @@ def evaluate(fitted: FittedModel, split: DataSplit) -> EvaluationReport:
         n_test=len(split.y_test),
         metrics=metrics,
         cv_scores=fitted.result.cv_scores,
+        primary_metric=fitted.result.primary_metric,
+        train_scores=fitted.result.train_scores,
     )
