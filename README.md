@@ -107,4 +107,5 @@ experiments/              scratch space for spikes (never imported by src/)
 3. [CONTRIBUTING.md](CONTRIBUTING.md): branching, commits, PRs, reviews
 4. [docs/standards/documentation.md](docs/standards/documentation.md): what must be documented
 5. [docs/architecture.md](docs/architecture.md): how the pieces fit
-6. [AGENTS.md](AGENTS.md): rules for Claude / Codex working in this repo
+6. [docs/hpc.md](docs/hpc.md): running on the CSUSM HPC
+7. [AGENTS.md](AGENTS.md): rules for Claude / Codex working in this repo
