@@ -30,6 +30,7 @@ mise run demo                   # offline run on the bundled fixture
 | `mise run test` | Offline unit + integration tests with coverage |
 | `mise run demo` | Offline end-to-end demo |
 | `mise run demo-datasets` | Same pipeline on five datasets, one line each |
+| `mise run compare-planners` | Rule-based vs. Gemini planner on the same data and budget. Add `-- --live` to run Gemini. See [docs/planner-comparison.md](docs/planner-comparison.md). |
 | `mise run check` | Everything CI runs. Run before every PR. |
 
 CLI directly: `uv run agent_cli.py --dataset <path|owner/dataset> --target price`
