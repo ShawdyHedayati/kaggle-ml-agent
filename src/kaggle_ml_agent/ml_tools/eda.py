@@ -123,6 +123,8 @@ def _parse_numeric_text(series: pd.Series, unit_override: str | None = None) -> 
     """
     splits = [_split_numeric_text(v) if isinstance(v, str) else None for v in series]
     units = Counter(s[1] for s in splits if s is not None and s[1])
+    # A unit fitted on the development rows (the harness's profile stage) is used as
+    # is. Otherwise the column's most common unit wins.
     unit = (
         unit_override
         if unit_override is not None

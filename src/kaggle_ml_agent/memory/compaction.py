@@ -148,11 +148,14 @@ def compact(
             belong to another run, if a `seq` does not come after the one before it,
             or if a review payload is invalid.
     """
+    # Work on a copy, so the caller's saved summary is untouched if a later event fails.
     summary = None if previous is None else previous.model_copy(deep=True)
     last_seq = -1 if previous is None else previous.last_seq
 
     for stored in events:
         event = stored.event
+        # seq must strictly increase. Anything else means the events are out of order or
+        # overlap the previous summary.
         if stored.seq <= last_seq:
             raise CompactionError(
                 f"Event seq {stored.seq} does not come after {last_seq}; "
@@ -194,6 +197,8 @@ def compact_run(store: JsonlRunStore, run_id: str) -> CompactionSummary:
         FileNotFoundError: If the run does not exist.
         CompactionError: If the run has no events yet, or a review payload is invalid.
     """
+    # Incremental: only events after the last summary are read. The log itself is never
+    # re-read from the start or edited.
     previous = store.load_compaction(run_id)
     after = -1 if previous is None else previous.last_seq
     new_events = list(store.read(run_id, after_seq=after))

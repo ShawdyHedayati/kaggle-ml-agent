@@ -135,8 +135,12 @@ def validate_param_grid(
     Raises:
         ValueError: If an option is unsupported, duplicated, empty, or too costly.
     """
+    # make_estimator rejects anything off the allow-list, and _prefixed_grid rejects
+    # parameter names sklearn doesn't know for that estimator.
     model = make_estimator(estimator, task)
     _prefixed_grid(model, param_grid)
+    # A tighter allow-list on top: only parameters with a known, bounded cost. sklearn
+    # accepts many more (n_jobs, warm_start, ...) that a planner shouldn't set.
     allowed_parameters = {
         "Ridge": {"alpha", "fit_intercept", "positive", "solver", "tol", "max_iter"},
         "Lasso": {"alpha", "fit_intercept", "positive", "selection", "tol", "max_iter"},
@@ -166,6 +170,8 @@ def validate_param_grid(
             raise ValueError(
                 f"Parameter {bare!r} has more than {MAX_PARAM_COMBINATIONS} candidate values."
             )
+        # repr rather than set(values), because Python treats 1 and True as equal and a set
+        # would merge them.
         if len(values) != len({repr(value) for value in values}):
             raise ValueError(f"Parameter {bare!r} contains duplicate values.")
         normalized[bare] = values
@@ -255,11 +261,14 @@ def validate_param_grid(
             and not all(v in {None, "l1", "l2"} for v in values)
         ):
             raise ValueError("LogisticRegression.penalty supports only l1, l2, or None.")
+    # The grid multiplies: 2 parameters with 3 values each is 9 combinations.
     n_combinations = len(ParameterGrid(normalized))
     if n_combinations > MAX_PARAM_COMBINATIONS:
         raise ValueError(
             f"Grid has {n_combinations} combinations; the budget is {MAX_PARAM_COMBINATIONS}."
         )
+    # Some values are only invalid together (an l1 penalty with the lbfgs solver), so
+    # check every combination the grid will try.
     for combo in ParameterGrid(normalized):
         if estimator == "LogisticRegression":
             solver = combo.get("solver", "lbfgs")
@@ -395,11 +404,12 @@ def search_and_fit(
 
     Raises:
         ValueError: If the estimator is not allowed, a parameter is unknown, the grid
-            is over budget, `cv_folds` is under 2, or the target transform doesn't
+            is over budget, `cv_folds` is outside 2 to 5, or the target transform doesn't
             fit the task or the target (log1p needs every target above -1).
     """
     task = split.summary.task_type
     seed = split.summary.random_state
+    # The plan schema allows 3 or 5 folds; this also guards direct callers.
     if not 2 <= cv_folds <= 5:
         raise ValueError(f"cv_folds must be between 2 and 5, got {cv_folds}")
     if max_combinations > MAX_PARAM_COMBINATIONS:
@@ -418,6 +428,7 @@ def search_and_fit(
     prefix = "model__" if model is base_model else "model__regressor__"
     # Validate keys against the bare estimator, which is where they really live.
     grid = _prefixed_grid(base_model, param_grid or {}, prefix)
+    # Same validation the plan gate ran, repeated so a direct call can't skip it.
     n_combinations = validate_param_grid(estimator, task, param_grid or {})
     max_features_values = (param_grid or {}).get(
         "max_features", (param_grid or {}).get("model__max_features", [])
@@ -437,6 +448,8 @@ def search_and_fit(
         except ValueError as exc:
             raise ValueError(f"Unsupported sklearn scoring metric {scorer!r}.") from exc
 
+    # An explicit strategy from the plan wins; otherwise follow the split, so
+    # stratified classification gets StratifiedKFold.
     strategies = {"KFold": KFold, "StratifiedKFold": StratifiedKFold}
     if cv_strategy is not None and cv_strategy not in strategies:
         raise ValueError(f"Unsupported CV strategy {cv_strategy!r}; use KFold or StratifiedKFold.")
@@ -450,6 +463,7 @@ def search_and_fit(
         raise ValueError(
             f"StratifiedKFold with {cv_folds} folds needs at least {cv_folds} rows per class."
         )
+    # Shuffled and seeded from the split, so the same --seed gives the same folds.
     cv = splitter(n_splits=cv_folds, shuffle=True, random_state=seed)
     pipeline = Pipeline([("prep", clone(preprocessor)), ("model", model)])
     # Train-fold scores feed the over/underfitting check in `diagnose` (FR-015).
