@@ -1,9 +1,9 @@
 # Scikit-Learn ML Tools
 
 - Owner: Area C (Kyle)
-- Status: In progress (Sprint 1 tools, log-transform target and quantile scaling
-  implemented; min(precision, recall) metric, feature importances and diagnostics
-  are Sprint 2)
+- Status: In progress (Sprint 1 tools, log-transform target, quantile scaling,
+  feature importances and FR-015 diagnostics implemented; the min(precision, recall)
+  metric is waiting on open question 8)
 - Requirements: FR-003, FR-004, FR-005, FR-007, FR-009 to FR-015, NFR-002, NFR-004
 
 ## Purpose
@@ -24,15 +24,17 @@ downloading data (Area E). It never executes LLM-generated code.
 - `ml_tools/schemas.py`: Pydantic result models (`DatasetProfile`, `ColumnProfile`,
   `TargetProfile`, `CoercionReport`, `TaskInference`, `PreprocessingConfig`,
   `SplitSummary`, `DataSplit`, `CVScore`, `FitResult`, `FittedModel`, `Metric`,
-  `EvaluationReport`)
+  `EvaluationReport`, `FeatureImportance`, `FeatureImportanceReport`,
+  `ModelDiagnostics`, `DiagnosticsReport`)
 - `ml_tools/eda.py`: `load_csv`, `coerce_numeric_columns`, `profile_dataset`
 - `ml_tools/framing.py`: `infer_task`
 - `ml_tools/preprocessing.py`: `build_preprocessor`, `split_data`
 - `ml_tools/modeling.py`: `ESTIMATORS` allow-list, `make_estimator`, `build_baseline`,
   `search_and_fit`
 - `ml_tools/metrics.py`: `evaluate`
+- `ml_tools/diagnostics.py`: `feature_importances`, `diagnose`
 - `ml_tools/__init__.py`: imports every tool module so all tools are registered
-- Not implemented yet: `balanced_min_precision_recall` (Sprint 2).
+- Not implemented yet: `balanced_min_precision_recall` (blocked on open question 8, #57).
 
 ## Public interface
 | Function / class | Signature | Notes |
@@ -52,10 +54,12 @@ downloading data (Area E). It never executes LLM-generated code.
 | `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10, target_transform="none", cv_strategy=None) -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). `cv_strategy` accepts `KFold` or `StratifiedKFold`; unknown scorers, invalid fold counts, unsupported parameters, and expensive values fail before fitting. |
 | `evaluate` | `(fitted: FittedModel, split: DataSplit) -> EvaluationReport` | FR-014 test metrics. |
 | `EvaluationReport.value` | `(name: str) -> float \| None` | Metric lookup helper. |
+| `feature_importances` | `(fitted: FittedModel) -> FeatureImportanceReport` | FR-4.2. The model's own importances, per input column and per encoded feature. |
+| `diagnose` | `(baseline: EvaluationReport, candidates: Sequence[EvaluationReport], metric: str \| None = None) -> DiagnosticsReport` | FR-015 comparison, fold variation, over/underfitting, trust verdict. Raises `ValueError` with no candidates or mixed task types. |
 
 Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 `infer_task`, `build_preprocessor`, `split_data`, `build_baseline`, `search_and_fit`,
-`evaluate`.
+`evaluate`, `feature_importances`, `diagnose`.
 
 ## Inputs and outputs
 - Consumes `TaskType` from `agents/models.py` and pandas DataFrames.
@@ -77,9 +81,12 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 | `PreprocessingConfig` | `numeric_imputation`, `categorical_imputation`, `categorical_encoding`, `unknown_category_handling`, `apply_scaling`, `scaling_method` (`standard` / `quantile`), `target_transform` (`none` / `log1p`). Same option names as Area A's `PreprocessingPlan` (minus `scaling_reason`); `scaling_method` and `target_transform` are new and not in the plan schema yet. |
 | `SplitSummary` | `target_column`, `task_type`, `feature_columns`, `n_train`, `n_test`, `n_dropped_missing_target`, `test_size`, `random_state`, `stratified`, `note` |
 | `DataSplit` (dataclass) | `X_train`, `X_test`, `y_train`, `y_test`, `summary` |
-| `FitResult` | `estimator`, `task_type`, `best_params`, `n_combinations`, `cv_strategy`, `cv_folds`, `primary_metric`, `cv_scores` (name to `CVScore`: mean, std, folds), `target_transform`, `fit_seconds` |
+| `FitResult` | `estimator`, `task_type`, `best_params`, `n_combinations`, `cv_strategy`, `cv_folds`, `primary_metric`, `cv_scores` (name to `CVScore`: mean, std, folds), `train_scores` (name to mean train-fold score), `target_transform`, `fit_seconds` |
 | `FittedModel` (dataclass) | `pipeline` (refit `Pipeline`), `result` |
-| `EvaluationReport` | `estimator`, `task_type`, `n_test`, `metrics` (list of `Metric`: name, value, unavailable_reason), `cv_scores` |
+| `EvaluationReport` | `estimator`, `task_type`, `n_test`, `metrics` (list of `Metric`: name, value, unavailable_reason), `cv_scores`, `primary_metric`, `train_scores` |
+| `FeatureImportanceReport` | `estimator`, `method` (`impurity` / `coefficient` / None), `columns` and `encoded_features` (lists of `FeatureImportance`: feature, importance), `note`, `unavailable_reason` |
+| `ModelDiagnostics` | `estimator`, `test_score`, `cv_mean`, `cv_std`, `cv_folds`, `train_score`, `improvement_over_baseline`, `beats_baseline`, `unstable_folds`, `overfitting`, `underfitting`, `test_matches_cv`, `notes` |
+| `DiagnosticsReport` | `metric`, `higher_is_better`, `baseline`, `candidates` (ranked best first), `best`, `trade_offs`, `trustworthy`, `reasons` |
 
 `DataSplit` and `FittedModel` hold DataFrames and a fitted pipeline, so they are
 dataclasses, not JSON. Store their `summary` / `result` in state and logs.
@@ -109,6 +116,8 @@ flowchart LR
     split --> fit[search_and_fit]
     pre --> fit
     fit --> eval[evaluate]
+    fit --> imp[feature_importances]
+    eval --> diag[diagnose]
 ```
 
 `search_and_fit` runs once for the baseline (`build_baseline`, no grid) and once per
@@ -182,6 +191,9 @@ The output lists the feature roles and excluded columns from the profile.
    winner, which is refit on all of `X_train`.
 5. Reports the best parameters and every metric's mean, std and per-fold values for
    the winner. Error metrics are flipped to positive and renamed (`mae`, `rmse`).
+6. Also records the winner's mean score on the CV training folds
+   (`return_train_score=True`) in `train_scores`, for the overfitting check in
+   `diagnose`.
 
 With `target_transform="log1p"` (regression only), the estimator is wrapped in
 `TransformedTargetRegressor(func=np.log1p, inverse_func=np.expm1)`. It learns
@@ -207,6 +219,39 @@ accuracy, accuracy, macro F1 for classification (balanced accuracy picks).
 - ROC-AUC uses `predict_proba`: binary scores the probability of `classes_[1]`,
   multiclass uses one-vs-rest. Unavailable with a reason when the test set has one
   class or the model has no `predict_proba`.
+- Copies `primary_metric` and `train_scores` from the fit, so `diagnose` needs only
+  evaluation reports.
+
+### `feature_importances`
+- RandomForest: `feature_importances_` (impurity). Ridge, Lasso, LogisticRegression:
+  absolute `coef_`, averaged over classes for multiclass. Dummy models have none and
+  come back with `unavailable_reason`.
+- Encoded features are named by the preprocessor (`numeric__x`,
+  `categorical__color_red`). `columns` adds each input column's one-hot outputs
+  together, so every input column appears once. Both lists sum to 1 and are sorted
+  most important first.
+- Coefficient importances carry a `note`: they rank fairly only on standardized
+  numeric features, and the note says so when `apply_scaling` is off.
+- Reads the fitted model only. Nothing is refit and test rows aren't used.
+
+### `diagnose`
+Works on one metric: R² for regression and the search's primary metric for
+classification by default, the same choice as the outcome gate. `mae` and `rmse` are
+lower-is-better; every other metric is higher-is-better.
+
+| Flag | Set when (0-to-1 scores) | Set when (error metrics) |
+| -- | -- | -- |
+| `unstable_folds` | CV std > 0.10 (the outcome gate's `FOLD_STD_LIMIT`) | CV std > 10% of the CV mean |
+| `overfitting` | train score > CV mean + 0.15 | CV error > 1.5 x train error |
+| `underfitting` | train score < baseline CV mean + 0.05 | train error >= 95% of baseline CV error |
+| `test_matches_cv` (False) | test differs from CV mean by more than 2 std + 0.05 | ... by more than 2 std + 15% of the CV mean |
+
+A flag is None when the scores it needs are missing. Candidates are ranked on the
+test score; ones without a test score go last. The best candidate is `trustworthy`
+only if it beats the baseline on the test score, none of its flags are set, and the
+test set has at least 30 rows. Every failed condition is listed in `reasons`. Other
+test metrics where a different candidate beats the best one are listed in
+`trade_offs`, so the winner is never shown on one metric alone (FR-015).
 
 ## Failure modes
 All raise `ValueError` with a message the user can act on (FR-003, FR-005).
@@ -227,6 +272,7 @@ All raise `ValueError` with a message the user can act on (FR-003, FR-005).
 | Unknown grid parameter, grid over budget, `cv_folds` < 2 | `search_and_fit` |
 | `target_transform="log1p"` on classification, or a training target <= -1 | `search_and_fit` |
 | Model and split disagree on task type | `evaluate` |
+| No candidates, or candidates with a different task type from the baseline | `diagnose` |
 
 Values that fail to parse in `coerce_numeric_columns` do not raise. They become
 missing and are counted in `CoercionReport.n_failed`. That includes values with a
@@ -265,6 +311,11 @@ Module constants, not CLI flags yet:
 | `MAX_PARAM_COMBINATIONS` | 10 | `modeling.py` |
 | `DEFAULT_CV_FOLDS` | 3 | `modeling.py` |
 | `DEFAULT_SCORING` | see `search_and_fit` above | `modeling.py` |
+| `FOLD_STD_LIMIT`, `FOLD_RELATIVE_STD_LIMIT` | 0.10, 0.10 | `diagnostics.py` |
+| `OVERFIT_GAP`, `OVERFIT_ERROR_RATIO` | 0.15, 1.5 | `diagnostics.py` |
+| `UNDERFIT_MARGIN`, `UNDERFIT_ERROR_RATIO` | 0.05, 0.95 | `diagnostics.py` |
+| `TEST_CV_TOLERANCE`, `TEST_CV_RELATIVE_TOLERANCE` | 0.05, 0.15 | `diagnostics.py` |
+| `MIN_TRUSTED_TEST_ROWS` | 30 | `diagnostics.py` |
 
 `max_categories`, `max_classes`, `test_size`, `seed`, `cv_folds`, `scoring` and
 `max_combinations` are also function arguments. The seed for CV and estimators comes
@@ -294,6 +345,11 @@ from the split, so one `--seed` controls the whole run.
 - `tests/unit/test_metrics.py`: regression and binary metrics, an undefined macro
   precision reported as unavailable (not 0, not dropped), ROC-AUC with one test
   class, task mismatch.
+- `tests/unit/test_diagnostics.py`: importances rank the real signal first for
+  RandomForest, Ridge and LogisticRegression, one-hot outputs add up per column,
+  ordinal encoding, the unscaled-coefficient note, Dummy has none; every `diagnose`
+  flag on both 0-to-1 and error metrics, ranking, trade-offs, missing scores, the
+  small-test-set reason, bad input, and train scores recorded by a real fit.
 - `tests/unit/test_leakage_and_reproducibility.py` (NFR-001, NFR-002):
   - Leakage: train and test rows are disjoint and aligned; the scaler's mean and
     std, the categorical imputer's mode and the one-hot categories all come from
@@ -309,7 +365,8 @@ from the split, so one `--seed` controls the whole run.
     manifest's SHA-256 covers that).
 - `tests/integration/test_ml_tools_pipeline.py` (`integration`): load to evaluate
   on the fixture with a baseline and two candidates, two runs give identical
-  reports, all Sprint 1 tools are registered.
+  reports, all tools are registered, and `diagnose` on the fixture (too few test
+  rows to trust).
 
 All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 
@@ -346,8 +403,18 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 - LightGBM is in Area A's estimator list and the live planner prompt, but not on
   this allow-list yet. A plan that picks it fails in `search_and_fit` with a
   `ValueError` listing the allowed estimators.
-- Model comparison, fold-variation diagnostics and over/underfitting flags (FR-015)
-  are not implemented.
+- Importances are the model's own (impurity or coefficients), not permutation
+  importance. Impurity importance favors high-cardinality features.
+- The `diagnose` thresholds are fixed rules of thumb, not tuned per dataset.
+- Default RandomForest nearly always gets `overfitting`: its train-fold score is close
+  to 1 by design (on the synthetic test data, train R² ~0.97 against CV ~0.75), so an
+  RF winner rarely comes back `trustworthy`. A wider gap for tree ensembles or the
+  out-of-bag score instead of the train score would fix it; not done yet.
+- With `target_transform="log1p"`, `feature_importances` reads the estimator inside
+  the `TransformedTargetRegressor`, so the importances describe the model of
+  `log1p(y)`.
+- Neither the harness report nor the outcome gate reads `diagnose` or
+  `feature_importances` yet; wiring them in belongs to Areas A, B and E.
 
 ## Changelog
 - 2026-11-26: add pre-profile positional split assignment; fit feature profiles and
@@ -369,6 +436,8 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   matching Area A; added `DatasetProfile.n_classes`
 - 2026-11-17: categorical pipeline casts to object before imputing, so bool feature
   columns no longer crash `SimpleImputer` (PR #27 review)
+- 2026-11-17: `feature_importances` and `diagnose` (FR-015); `search_and_fit` records
+  train-fold scores and `evaluate` carries them with the primary metric (#53)
 - 2026-11-17: `load_csv` takes an `encoding` (default unchanged), so the harness can read
   Windows-1252 files from Kaggle (Area E, #44)
 - 2026-11-17: numbers stored as text can carry units and ranges (`963 hp`, `70-85 hp`,
@@ -381,3 +450,5 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   `log1p(y)` with metrics on the original scale (#54)
 - 2026-11-17: leakage and reproducibility tests for every fitted preprocessing step
   and each CV fold (#56)
+- 2026-11-23: `feature_importances` reads through the log1p `TransformedTargetRegressor`
+  wrapper; RandomForest overfitting note in Known limitations (PR #58 review)

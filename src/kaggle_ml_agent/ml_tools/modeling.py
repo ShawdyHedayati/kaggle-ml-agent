@@ -334,6 +334,25 @@ def _cv_scores(search: GridSearchCV, scoring: list[str], folds: int) -> dict[str
     return scores
 
 
+def _train_scores(search: GridSearchCV, scoring: list[str]) -> dict[str, float]:
+    """Mean score on the CV *training* folds for the winning parameters.
+
+    With `return_train_score=True`, GridSearchCV also scores each fold's model on
+    the rows it was fit on (`mean_train_<scorer>`). Comparing that with the
+    held-out `mean_test_<scorer>` is the standard over/underfitting signal. Same
+    sign flip and short names as `_cv_scores`, so `diagnose` can compare them
+    directly. These are not the final test-set scores; those come from `evaluate`.
+    """
+    results: dict[str, Any] = search.cv_results_
+    # Row of cv_results_ for the parameter combination the refit picked.
+    best = search.best_index_
+    return {
+        _score_name(s): (-1.0 if s.startswith("neg_") else 1.0)
+        * float(results[f"mean_train_{s}"][best])
+        for s in scoring
+    }
+
+
 @register_tool("search_and_fit")
 def search_and_fit(
     split: DataSplit,
@@ -371,8 +390,8 @@ def search_and_fit(
         cv_strategy: `"KFold"` or `"StratifiedKFold"`; None follows the split policy.
 
     Returns:
-        The refit pipeline and a `FitResult` with the best parameters and per-fold
-        scores for every metric.
+        The refit pipeline and a `FitResult` with the best parameters, per-fold
+        CV scores and mean train-fold scores for every metric.
 
     Raises:
         ValueError: If the estimator is not allowed, a parameter is unknown, the grid
@@ -433,8 +452,15 @@ def search_and_fit(
         )
     cv = splitter(n_splits=cv_folds, shuffle=True, random_state=seed)
     pipeline = Pipeline([("prep", clone(preprocessor)), ("model", model)])
+    # Train-fold scores feed the over/underfitting check in `diagnose` (FR-015).
     search = GridSearchCV(
-        pipeline, grid, scoring=scorers, refit=scorers[0], cv=cv, error_score="raise"
+        pipeline,
+        grid,
+        scoring=scorers,
+        refit=scorers[0],
+        cv=cv,
+        error_score="raise",
+        return_train_score=True,
     )
 
     started = time.perf_counter()
@@ -452,6 +478,7 @@ def search_and_fit(
         cv_folds=cv_folds,
         primary_metric=_score_name(scorers[0]),
         cv_scores=_cv_scores(search, scorers, cv_folds),
+        train_scores=_train_scores(search, scorers),
         target_transform=target_transform,
         fit_seconds=round(elapsed, 3),
     )
