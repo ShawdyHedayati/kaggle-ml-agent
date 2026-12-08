@@ -50,9 +50,13 @@ class RunConfig(BaseModel):
     dataset: str
     target: str | None = None
     task: TaskType | None = None
+    # The CLI accepts the names in cli.PROVIDERS, but only none and gemini can run
+    # (ADR 0005); the others end with a configuration error.
     provider: str = "none"
     max_iterations: int = Field(default=3, ge=1, le=10)
     seed: int = 42
+    # Not used by the CLI, which builds the path from --state-file (cli-harness.md,
+    # Known limitations).
     state_file: Path = Path("artifacts/scratchpad.json")
 
 
@@ -72,7 +76,7 @@ class Event(BaseModel):
     run_id: str
     ts: datetime = Field(default_factory=lambda: datetime.now(UTC))
     stage: str
-    kind: str  # transition | tool_call | metric | review | warning | retry | artifact
+    kind: str  # transition | tool_call | metric | review | warning | retry | artifact | decision
     payload: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -108,6 +108,8 @@ MANIFEST_FILE = "manifest.json"
 # Tried in order. Plenty of Kaggle CSVs were saved by Excel on Windows (cp1252), and
 # latin-1 accepts any byte, so it is the last resort.
 ENCODINGS = ("utf-8-sig", "cp1252", "latin-1")
+# Input limits (ADR 0007). Oversized files are refused before they're hashed or loaded,
+# so one huge CSV can't stall a run.
 MAX_DATASET_BYTES = datasets.MAX_CSV_BYTES
 MAX_DATASET_ROWS = 50_000
 MAX_DATASET_COLUMNS = 500
@@ -312,6 +314,9 @@ def _write_text_atomic(path: Path, text: str) -> None:
     """
     temp_path: Path | None = None
     try:
+        # Write next to the final file (same folder, same disk) so os.replace is an atomic
+        # rename, and fsync first so a crash can't leave a renamed but empty file. Readers
+        # see either the old complete file or the new one, never a partial write.
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -342,6 +347,8 @@ def _build_evidence(ctx: RunContext, artifact_names: list[str]) -> dict[str, Any
         JSON-safe run provenance. The evidence file and append-only event log are
         deliberately excluded from its own artifact digest map.
     """
+    # src/kaggle_ml_agent/agents/<this file> -> repo root. Only a source checkout has
+    # uv.lock there; an installed package records the lock digest as None.
     repo_root = Path(__file__).resolve().parents[3]
     lockfile = repo_root / "uv.lock"
     try:
@@ -378,8 +385,12 @@ def _build_evidence(ctx: RunContext, artifact_names: list[str]) -> dict[str, Any
                 "execution": execution,
             },
         },
+        # CV means and final test scores stay under separate keys: they answer different
+        # questions (ADR 0006).
         "development_metrics": {row["model"]: row.get("cv_mean", {}) for row in results},
         "final_test_metrics": {row["model"]: row.get("test", {}) for row in results},
+        # The evidence file can't hash itself, and the JSONL log is still being appended to,
+        # so neither is listed. The log records this file's digest instead (ADR 0008).
         "artifacts": {
             name: sha256_of(ctx.run_dir / name)
             for name in artifact_names
@@ -396,6 +407,9 @@ def _read_csv(path: Path) -> tuple[pd.DataFrame, str]:
             "input",
             f"CSV is {size} bytes; the limit is {MAX_DATASET_BYTES} bytes. Use a smaller file.",
         )
+    # For each encoding, stream the file once with the csv module to enforce the column
+    # and row limits before pandas loads it. A UnicodeDecodeError anywhere in that pass
+    # means the encoding is wrong, so the next one is tried.
     for encoding in ENCODINGS:
         try:
             with path.open(encoding=encoding, newline="") as handle:
@@ -451,6 +465,8 @@ def ingest(ctx: RunContext) -> None:
             },
         )
     try:
+        # Checked here as well as in _read_csv, because build_manifest hashes the whole
+        # file first and hashing a huge file is slow.
         size = path.stat().st_size
     except OSError as exc:
         raise StageError("input", f"Could not inspect {path.name}: {exc}") from exc
@@ -484,6 +500,9 @@ def profile(ctx: RunContext) -> None:
     target = ctx.config.target
     if target is not None:
         try:
+            # ADR 0006: fix which rows are development and which are final test before any
+            # profiling, so nothing the planner sees comes from the test rows. Only the target
+            # is read here, to drop missing targets and to stratify.
             ctx.assigned_positions = assign_split_positions(
                 df, target, ctx.config.task, DEFAULT_TEST_SIZE, ctx.config.seed
             )
@@ -498,6 +517,8 @@ def profile(ctx: RunContext) -> None:
         result = profile_dataset(development, target=target)
         # Numbers stored as text ("$161,000") are converted once, then profiled again.
         if result.numeric_like_text_columns:
+            # Learn each column's unit from the development rows only, then apply those units
+            # to every row. Letting the test rows vote on the unit would leak them.
             _, fit_reports = coerce_numeric_columns(development, result.numeric_like_text_columns)
             fitted_units: dict[str, str | None] = {r.column: r.unit or "" for r in fit_reports}
             df, reports = coerce_numeric_columns(
@@ -544,6 +565,8 @@ def frame_task(ctx: RunContext) -> None:
         framing = infer_task(data_profile, task=config.task)
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
+    # For example an integer target with only a few values: classes or a count? The user
+    # decides with --task instead of the code guessing.
     if framing.needs_confirmation:
         raise NeedsInputError(
             f"{framing.reason}. Pass --task regression or --task classification to confirm."
@@ -562,6 +585,8 @@ async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
+    # The key is read here and only here (NFR-006). It never goes into RunConfig, the
+    # state, an event or the prompt; tests/integration/test_no_secrets.py checks that.
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise StageError("configuration", "Set GEMINI_API_KEY in .env to use --provider gemini.")
@@ -576,6 +601,8 @@ async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
                 model=GoogleModel(model_name, provider=provider),
                 run_metadata=run_metadata,
             )
+    # Provider errors become fixed messages with a failure class. The exception text is
+    # never copied in, because provider errors can echo request details.
     except ModelHTTPError as exc:
         status = exc.status_code
         if status in (401, 403, 404):
@@ -590,6 +617,8 @@ async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
         ) from exc
     except UnexpectedModelBehavior as exc:
         raise StageError("model", "Gemini did not return a valid execution plan.") from exc
+    # Only successful calls are recorded. Failed requests and backoff retries are not
+    # (Future work in docs/PLAN.md).
     ctx.summary["planner_model"] = model_name
     resolved_version = run_metadata.get("resolved_model_version", "unavailable")
     ctx.summary["planner_model_version"] = resolved_version
@@ -606,6 +635,8 @@ def plan(ctx: RunContext) -> None:
         _need(ctx.profile, "The profile"), _need(ctx.framing, "The framing")
     )
     if config.provider == "gemini":
+        # The stage stays synchronous so both runners can call it. The graph runs it in a
+        # worker thread for Gemini, so asyncio.run gets a thread with no loop of its own.
         result = asyncio.run(_gemini_plan(ctx, planner_input))
     elif config.provider == "none":
         result = generate_plan(planner_input, config)
@@ -674,6 +705,8 @@ def prepare_and_search(ctx: RunContext) -> None:
     """Split, build the preprocessor, and fit the baseline and each candidate (Area C)."""
     framing = _need(ctx.framing, "The framing")
     current = _need(ctx.plan, "The plan")
+    # Apply the plan's feature exclusions to the framing the tools actually use, so an
+    # excluded column really is left out of the preprocessor and the split (ADR 0007).
     excluded = set(current.framing.excluded_columns)
     effective_framing = framing.model_copy(
         update={
@@ -685,6 +718,9 @@ def prepare_and_search(ctx: RunContext) -> None:
         raise StageError(
             "input", "The plan excludes every usable feature; keep at least one feature."
         )
+    # Re-check the whole run's grid budget before anything is fitted. The plan gate
+    # already did, but this stage can also be called without it. The 1 is the
+    # baseline's single combination.
     combinations = 1
     for candidate in current.candidates:
         try:
@@ -757,6 +793,8 @@ def prepare_and_search(ctx: RunContext) -> None:
         "preprocessing": current.preprocessing.model_dump(mode="json"),
         "excluded_columns": current.framing.excluded_columns,
     }
+    # Fail before fitting anything if the folds can't be built, rather than after the
+    # baseline has already used part of the budget.
     if current.cv.strategy == "StratifiedKFold":
         class_counts = split.y_train.value_counts()
         if class_counts.empty or int(class_counts.min()) < current.cv.n_splits:
@@ -781,6 +819,8 @@ def prepare_and_search(ctx: RunContext) -> None:
             ctx.emit("warning", {"estimator": name, "reason": errors[-1]})
             continue
         try:
+            # Charge the full reservation before the search starts, so a search that fails
+            # partway still counts against the budget (ADR 0007's accounting rule).
             requested_combinations = validate_param_grid(name, framing.task_type, grid)
             ctx.summary["execution"]["charged_combinations"] += requested_combinations
             ctx.summary["execution"]["charged_cv_fits"] += (
@@ -803,6 +843,8 @@ def prepare_and_search(ctx: RunContext) -> None:
             errors.append(f"{name}: {exc}")
             ctx.emit("warning", {"estimator": name, "reason": str(exc)})
             continue
+        # The executor must have run exactly what was validated and charged. A mismatch is
+        # a bug in our code, not a problem with the user's data.
         if model.result.n_combinations != requested_combinations:
             raise StageError(
                 "internal", "Executor combination count differs from the validated plan."
@@ -817,6 +859,8 @@ def prepare_and_search(ctx: RunContext) -> None:
         ctx.emit("tool_call", {"tool": "search_and_fit", **model.result.model_dump(mode="json")})
     if current.baseline not in fitted:
         raise StageError("model", f"The baseline {current.baseline} could not be fitted: {errors}")
+    # ADR 0006: pick the winner on development CV with the plan's first scorer, before
+    # any test score exists. Short names match FitResult.cv_scores (mae, rmse, r2, ...).
     metric = current.cv.scoring[0].removeprefix("neg_")
     metric = {"mean_absolute_error": "mae", "root_mean_squared_error": "rmse"}.get(metric, metric)
     candidates = [c.estimator for c in current.candidates if c.estimator in fitted]
@@ -841,6 +885,8 @@ def evaluate(ctx: RunContext) -> None:
     """Score the CV-locked winner and dummy baseline on the final test set (FR-014)."""
     split = _need(ctx.split, "The split")
     baseline = _need(ctx.plan, "The plan").baseline
+    # Only the baseline and the CV winner are scored on the test set, once each. The
+    # other candidates never see it, so the test set can't be used to pick the winner.
     names: list[str] = [baseline]
     if ctx.selected_estimator is not None:
         names.append(ctx.selected_estimator)
@@ -963,6 +1009,8 @@ def _run_graph(ctx: RunContext) -> RunOutcome | None:
     )
 
     state = run_workflow_sync(ctx.state, GraphDeps(store=ctx.store, run=ctx))
+    # No outcome and a stop at ask_user means the graph paused for the user. Report the
+    # question the paused node saved, so the CLI can show it and exit with needs_input.
     if state.outcome is None and state.current_stage == "ask_user":
         question = pending_question(ctx.store, state.run_id)
         raise NeedsInputError(question or "The graph paused for an answer.")
@@ -1148,6 +1196,7 @@ def run(
             downloader=downloader,
         )
         ctx.summary.update(run_id=run_id, seed=config.seed, provider=config.provider, runner=runner)
+        # Stays failed unless a runner finishes or the run pauses for input.
         status = "failed"
         try:
             outcome = _run_graph(ctx) if runner == "graph" else _run_linear(ctx)
@@ -1164,6 +1213,8 @@ def run(
         except Exception as exc:
             # Anything unexpected is still recorded, as an internal failure (FR-023).
             state.outcome = RunOutcome.FAILED
+            # Class and stage only, never str(exc): library and provider errors can echo keys
+            # or data into the artifacts (ADR 0008, NFR-006).
             message = f"Unexpected {type(exc).__name__} during {state.current_stage}."
             ctx.summary.update(failure_class="internal", message=message)
             ctx.emit("warning", {"failure_class": "internal", "error": message})
@@ -1171,6 +1222,8 @@ def run(
         ctx.summary["stages"] = [h["stage"] for h in state.state_history]
         # Keep the paused node the graph saved, so resume knows where to restart.
         store.save_snapshot(state, store.load_pending(run_id))
+        # ADR 0008 order: the snapshot, summary and report are final first, then
+        # evidence.json hashes them, then the log records evidence.json's own digest.
         ctx.summary["evidence_file"] = EVIDENCE_FILE
         _write_json(ctx.run_dir / SUMMARY_FILE, ctx.summary)
         _write_text_atomic(ctx.run_dir / REPORT_FILE, render_report(ctx.summary))

@@ -181,6 +181,8 @@ def kaggle_download(ref: str, folder: Path) -> None:
             "kaggle.com and that you can open it while logged in. If you meant a local "
             "file, check the path.",
         ) from exc
+    # Downloaded with unzip=False so the archive is checked before anything is written
+    # (ADR 0007). The Kaggle client can't cap the transfer itself.
     archives = sorted(folder.glob("*.zip"))
     if not archives:
         raise DatasetError("input", f"Kaggle download for {ref!r} did not contain a zip archive.")
@@ -195,6 +197,8 @@ def kaggle_download(ref: str, folder: Path) -> None:
                 )
             with zipfile.ZipFile(archive_path) as archive:
                 members = [member for member in archive.infolist() if not member.is_dir()]
+                # Check the total uncompressed size before extracting anything, so a small archive
+                # that expands to gigabytes is refused up front.
                 expanded_bytes = sum(member.file_size for member in members)
                 if expanded_bytes > MAX_CSV_BYTES:
                     raise DatasetError(
@@ -202,6 +206,8 @@ def kaggle_download(ref: str, folder: Path) -> None:
                         f"Kaggle archive expands to {expanded_bytes} bytes; the extraction "
                         f"limit is {MAX_CSV_BYTES} bytes. Use a smaller dataset.",
                     )
+                # Refuse any member whose path would land outside the folder, for example
+                # '../../.bashrc' (a zip-slip archive).
                 root = folder.resolve()
                 for member in members:
                     destination = (folder / Path(member.filename)).resolve()

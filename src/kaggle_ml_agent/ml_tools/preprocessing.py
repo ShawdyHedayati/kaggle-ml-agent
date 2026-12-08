@@ -184,10 +184,14 @@ def assign_split_positions(
     if target_column not in df:
         raise ValueError(f"Target '{target_column}' is not in the data.")
     y = df[target_column]
+    # Work with row positions, not index labels: positions always pick exactly one row,
+    # even if the index has duplicate labels.
     positions = np.flatnonzero(y.notna().to_numpy())
     y = y.iloc[positions]
     if len(positions) < 4:
         raise ValueError(f"Only {len(positions)} rows have a target; need at least 4 to split.")
+    # Only used when --task wasn't given, to decide whether to stratify. An ambiguous
+    # target pauses for --task in frame_task anyway.
     inferred_classification = not pd.api.types.is_numeric_dtype(y) or y.nunique() == 2
     if pd.api.types.is_numeric_dtype(y) and pd.api.types.is_integer_dtype(y) and y.nunique() <= 10:
         inferred_classification = True
@@ -258,6 +262,8 @@ def split_data(
             X, y, test_size=test_size, random_state=seed, stratify=y if stratified else None
         )
     else:
+        # Reuse the membership fixed before profiling (ADR 0006) instead of splitting again,
+        # so the test rows are exactly the ones the profile and planner never saw.
         train_positions, test_positions = assigned_positions
         X_train = df.iloc[train_positions].loc[:, features]
         X_test = df.iloc[test_positions].loc[:, features]

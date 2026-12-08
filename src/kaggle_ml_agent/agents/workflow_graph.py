@@ -128,6 +128,7 @@ def _replan_or_reject(ctx: Ctx, decision: Decision) -> Plan | End[WorkflowState]
     at most three times.
     """
     state = ctx.state
+    # current_iteration starts at 0, so the attempt just finished is current_iteration + 1.
     out_of_budget = state.current_iteration + 1 >= state.config.max_iterations
     if decision is Decision.REJECT or out_of_budget:
         return _finish(state, RunOutcome.REJECTED)
@@ -244,7 +245,7 @@ class PrepareAndSearch(WorkflowNode):
 
 @dataclass
 class Evaluate(WorkflowNode):
-    """Score every fitted model on the test set (harness ``evaluate``)."""
+    """Score the CV winner and the baseline on the test set (harness ``evaluate``)."""
 
     name: ClassVar[str] = "evaluate"
 
@@ -342,8 +343,11 @@ async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
     graph = build_graph()
     async with graph.iter(state=state, deps=deps, inputs=Ingest()) as run:
         async for step in run:
+            # The end marker carries the final state, which is the same object as `state`.
             if isinstance(step, EndMarker):
                 continue
+            # Each step is the set of nodes about to run. Stop before AskUser runs, so its
+            # question is saved on disk instead of lost when this function returns.
             paused = [task.inputs for task in step if isinstance(task.inputs, AskUser)]
             if paused:
                 state.current_stage = AskUser.name

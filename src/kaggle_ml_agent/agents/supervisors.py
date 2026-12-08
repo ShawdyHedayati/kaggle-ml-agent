@@ -116,6 +116,8 @@ def review_plan(
     evidence: list[str] = []
     recommendations: list[str] = []
 
+    # The plan has to describe the problem the profile found. A planner that changed
+    # the target or task type would get a different problem graded.
     if plan.framing.task_type is not profile.task_type:
         evidence.append(
             f"Plan task is {plan.framing.task_type.value}, profile task is "
@@ -154,6 +156,8 @@ def review_plan(
         if candidate.estimator not in supported and candidate.estimator not in wrong:
             evidence.append(f"Area C can't fit {candidate.estimator} yet")
             recommendations.append(f"Pick from {', '.join(supported)}")
+    # ADR 0007 from here on: the plan must match what the executor can actually run, so
+    # nothing unsupported is discovered after models have started fitting.
     names = [candidate.estimator for candidate in plan.candidates]
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
@@ -171,6 +175,8 @@ def review_plan(
     if len(plan.cv.scoring) != len(set(plan.cv.scoring)):
         evidence.append("cv.scoring contains duplicate metrics")
         recommendations.append("List each scoring metric once")
+    # get_scorer raises on names sklearn doesn't know. One bad name is enough to send
+    # the plan back, so stop at the first.
     for scorer in plan.cv.scoring:
         try:
             get_scorer(scorer)
@@ -268,6 +274,9 @@ def review_plan(
             f"Plan seed is {plan.split.random_state} but the run is configured with {config.seed}"
         )
         recommendations.append(f"Set split.random_state={config.seed}")
+    # ADR 0006: the holdout is fixed before planning (80/20, seeded, stratified for
+    # classification). A plan asking for a different split is sent back rather than
+    # silently ignored.
     if plan.split.test_size != 0.2:
         evidence.append(
             f"Plan test_size is {plan.split.test_size}, but this workflow fixes it at 0.2"
