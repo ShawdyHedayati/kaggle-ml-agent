@@ -157,20 +157,20 @@ def test_plan_reject_ends_immediately():
     assert store.snapshots[-1].outcome is RunOutcome.REJECTED
 
 
-def test_result_revise_replans_then_completes():
+def test_result_revise_is_terminal_after_final_evaluation():
     state, store = start(review_result=scripted(Decision.REVISE, Decision.ACCEPT))
 
-    assert state.outcome is RunOutcome.COMPLETED
-    assert state.current_iteration == 1
-    assert store.stages().count("evaluate") == 2
-    assert [e.kind for e in store.events].count("retry") == 1
+    assert state.outcome is RunOutcome.REJECTED
+    assert state.current_iteration == 0
+    assert store.stages().count("evaluate") == 1
+    assert [e.kind for e in store.events].count("retry") == 0
 
 
 def test_result_revisions_are_bounded():
     state, store = start(max_iterations=3, review_result=scripted(Decision.REVISE))
 
     assert state.outcome is RunOutcome.REJECTED
-    assert store.stages().count("evaluate") == 3
+    assert store.stages().count("evaluate") == 1
     assert "persist" not in store.stages()
     assert store.snapshots[-1].outcome is RunOutcome.REJECTED
 

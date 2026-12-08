@@ -1,6 +1,10 @@
 """Tests for --dataset resolution and Kaggle downloads (Area E). No network: the
 downloader is a fake that writes CSVs."""
 
+import types
+import zipfile
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -120,6 +124,32 @@ def test_kaggle_exiting_without_credentials_is_a_configuration_error(tmp_path, m
         datasets.kaggle_download("owner/cars", tmp_path)
 
     assert exc.value.kind == "configuration"
+
+
+def test_kaggle_archive_expansion_limit_is_checked_before_extract(tmp_path, monkeypatch):
+    monkeypatch.setattr(datasets, "MAX_CSV_BYTES", 1_000)
+
+    class FakeApi:
+        def authenticate(self):
+            return None
+
+        def dataset_download_files(self, ref, path, unzip, quiet):
+            assert (ref, unzip, quiet) == ("owner/cars", False, True)
+            with zipfile.ZipFile(
+                Path(path) / "cars.zip", "w", compression=zipfile.ZIP_DEFLATED
+            ) as archive:
+                archive.writestr("cars.csv", "x" * 10_000)
+
+    monkeypatch.setattr(
+        datasets.importlib,
+        "import_module",
+        lambda name: types.SimpleNamespace(KaggleApi=FakeApi),
+    )
+    with pytest.raises(datasets.DatasetError, match="extraction limit") as exc:
+        datasets.kaggle_download("owner/cars", tmp_path)
+
+    assert exc.value.kind == "input"
+    assert not (tmp_path / "cars.csv").exists()
 
 
 def test_interrupted_download_is_downloaded_again(tmp_path):

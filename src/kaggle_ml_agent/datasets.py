@@ -11,8 +11,9 @@ Accepted forms:
     https://www.kaggle.com/datasets/owner/dataset       Kaggle URL, same as owner/dataset
 
 Kaggle downloads go to `<cache>/<owner>/<dataset>/` and are reused on the next run, so
-a demo doesn't download twice. A `.complete` marker is written once a download
-finishes, so an interrupted one is downloaded again rather than reused. The Kaggle API
+a demo doesn't download twice. Archives are bounded before extraction. A `.complete`
+marker is written once a download finishes, so an interrupted one is downloaded again
+rather than reused. The Kaggle API
 finds its credentials itself (`kaggle auth login`, `~/.kaggle/access_token`,
 `KAGGLE_API_TOKEN`, `~/.kaggle/kaggle.json`, or `KAGGLE_USERNAME` / `KAGGLE_KEY`). The
 token never goes into events, the manifest, or the report.
@@ -23,6 +24,7 @@ from __future__ import annotations
 import importlib
 import re
 import shutil
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +45,7 @@ def _is_slug(part: str) -> bool:
 
 # Written after a download finishes. A folder without it is a partial download.
 COMPLETE_MARKER = ".complete"
+MAX_CSV_BYTES = 50_000_000
 
 _SETUP_HELP = (
     "Kaggle isn't set up. Any of these works: run `kaggle auth login`; put a token in "
@@ -169,7 +172,7 @@ def kaggle_download(ref: str, folder: Path) -> None:
     except (OSError, ValueError) as exc:
         raise DatasetError("configuration", f"{_SETUP_HELP} Details: {exc}") from exc
     try:
-        api.dataset_download_files(ref, path=str(folder), unzip=True, quiet=True)
+        api.dataset_download_files(ref, path=str(folder), unzip=False, quiet=True)
     except Exception as exc:
         # The client raises its own HTTP and API error types; all mean "couldn't get it".
         raise DatasetError(
@@ -178,6 +181,42 @@ def kaggle_download(ref: str, folder: Path) -> None:
             "kaggle.com and that you can open it while logged in. If you meant a local "
             "file, check the path.",
         ) from exc
+    archives = sorted(folder.glob("*.zip"))
+    if not archives:
+        raise DatasetError("input", f"Kaggle download for {ref!r} did not contain a zip archive.")
+    for archive_path in archives:
+        try:
+            compressed_bytes = archive_path.stat().st_size
+            if compressed_bytes > MAX_CSV_BYTES:
+                raise DatasetError(
+                    "input",
+                    f"Kaggle archive is {compressed_bytes} bytes; the download cache limit "
+                    f"is {MAX_CSV_BYTES} bytes. Use a smaller dataset.",
+                )
+            with zipfile.ZipFile(archive_path) as archive:
+                members = [member for member in archive.infolist() if not member.is_dir()]
+                expanded_bytes = sum(member.file_size for member in members)
+                if expanded_bytes > MAX_CSV_BYTES:
+                    raise DatasetError(
+                        "input",
+                        f"Kaggle archive expands to {expanded_bytes} bytes; the extraction "
+                        f"limit is {MAX_CSV_BYTES} bytes. Use a smaller dataset.",
+                    )
+                root = folder.resolve()
+                for member in members:
+                    destination = (folder / Path(member.filename)).resolve()
+                    if not destination.is_relative_to(root):
+                        raise DatasetError("input", "Kaggle archive contains an unsafe file path.")
+                archive.extractall(folder)
+        except zipfile.BadZipFile as exc:
+            raise DatasetError(
+                "input", f"Kaggle download for {ref!r} is not a valid zip file."
+            ) from exc
+        except (OSError, RuntimeError) as exc:
+            raise DatasetError(
+                "input", f"Couldn't safely extract Kaggle dataset {ref!r}: {exc}"
+            ) from exc
+        archive_path.unlink(missing_ok=True)
 
 
 def _csvs(folder: Path) -> list[Path]:

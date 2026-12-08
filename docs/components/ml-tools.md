@@ -10,8 +10,9 @@
 The deterministic ML executor. It profiles the dataset (schema checks and EDA),
 frames the task as regression or classification, builds leakage-safe preprocessing
 inside sklearn `Pipeline` / `ColumnTransformer`, splits the data with a recorded seed
-(`random_state=42`), fits a Dummy baseline plus a bounded search (<= 10 param combos,
-3-fold CV), and computes metrics and diagnostics. Every tool is a pure, typed function
+(`random_state=42`), fits a Dummy baseline plus a bounded search (at most 10 parameter
+combinations across the complete run, including the baseline, with 3 or 5 folds), and
+computes metrics and diagnostics. Every tool is a pure, typed function
 registered with `@register_tool` so the graph can call it by name.
 
 It is not responsible for deciding *which* plan to run (Area A proposes, gates
@@ -40,14 +41,15 @@ downloading data (Area E). It never executes LLM-generated code.
 | `get_tool` | `(name: str) -> Callable[..., Any]` | Raises `KeyError` if unknown |
 | `list_tools` | `() -> list[str]` | Sorted registered names |
 | `load_csv` | `(path: str \| Path, encoding: str = "utf-8-sig") -> pd.DataFrame` | Strips a UTF-8 BOM and spaces after delimiters. Raises `ValueError` on duplicate header names, `UnicodeDecodeError` if the file isn't in `encoding`. |
-| `coerce_numeric_columns` | `(df, columns: list[str]) -> tuple[pd.DataFrame, list[CoercionReport]]` | Reads currency, thousands separators, units (`963 hp`) and ranges (`70-85 hp` as the midpoint) into floats, one unit per column. Returns a copy. |
+| `coerce_numeric_columns` | `(df, columns: list[str], units=None) -> tuple[pd.DataFrame, list[CoercionReport]]` | Reads currency, thousands separators, units (`963 hp`) and ranges (`70-85 hp` as the midpoint) into floats. The harness fits the unit choice on development rows and applies it to all rows. Returns a copy. |
 | `profile_dataset` | `(df, target: str \| None = None, max_categories: int = 20) -> DatasetProfile` | FR-003 schema checks + FR-004 EDA. |
 | `infer_task` | `(profile, task: TaskType \| None = None, max_classes: int = 20) -> TaskInference` | FR-005 framing with evidence. |
 | `build_preprocessor` | `(numeric_columns, categorical_columns, config: PreprocessingConfig \| None = None) -> ColumnTransformer` | Unfitted. FR-010. |
-| `split_data` | `(df, framing: TaskInference, test_size=0.2, seed=42, stratify: bool \| None = None) -> DataSplit` | FR-011. |
+| `assign_split_positions` | `(df, target_column, task=None, test_size=0.2, seed=42) -> (train_positions, test_positions)` | Assign rows before feature profiling; missing-target rows are excluded. |
+| `split_data` | `(df, framing: TaskInference, test_size=0.2, seed=42, stratify: bool \| None = None, assigned_positions=None) -> DataSplit` | FR-011; reuses harness-assigned membership when supplied. |
 | `build_baseline` | `(task: TaskType) -> str` | `DummyRegressor` or `DummyClassifier` (FR-007). |
 | `make_estimator` | `(name: str, task: TaskType, seed: int = 42) -> BaseEstimator` | Allow-list lookup. Not a registered tool. |
-| `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10, target_transform="none") -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). |
+| `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10, target_transform="none", cv_strategy=None) -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). `cv_strategy` accepts `KFold` or `StratifiedKFold`; unknown scorers, invalid fold counts, unsupported parameters, and expensive values fail before fitting. |
 | `evaluate` | `(fitted: FittedModel, split: DataSplit) -> EvaluationReport` | FR-014 test metrics. |
 | `EvaluationReport.value` | `(name: str) -> float \| None` | Metric lookup helper. |
 
@@ -83,12 +85,22 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 dataclasses, not JSON. Store their `summary` / `result` in state and logs.
 
 ## Behavior
-The intended order, which the graph (Area B) will run:
+
+### Development and final evaluation boundary
+
+The harness fixes train/test row positions from the target before profiling feature
+statistics. Missing-target rows are omitted, duplicate index labels remain safe, and
+classification labels are used only to stratify the assignment when feasible. The
+harness profiles development rows and learns numeric-text unit choices there; fitted
+preprocessing remains inside each CV training fold. Final test rows are evaluated
+after candidate settings are fixed and are not used to choose the reported winner.
+The harness order:
 
 ```mermaid
 flowchart LR
-    load[load_csv] --> profile[profile_dataset]
-    profile -->|numeric_like_text_columns| coerce[coerce_numeric_columns]
+    load[load_csv] --> assign[assign_split_positions]
+    assign -->|development rows| profile[profile_dataset]
+    profile -->|development-fitted unit rules| coerce[coerce_numeric_columns]
     coerce --> profile
     profile --> infer[infer_task]
     infer -->|needs_confirmation| ask[ask_user, Area B]
@@ -322,7 +334,15 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   worse (test R² 0.91 to 0.85), as expected for an unskewed target; its benefit is
   on skewed targets like the full car dataset in spike 0001.
 - Group-aware and time-aware CV are not supported (`GroupKFold` in Area A's plan
-  schema has no implementation here).
+  schema is rejected by the plan gate because no group column is configured).
+- Search is `GridSearchCV` only. Each estimator grid is capped at 10 combinations,
+  and the plan gate also caps the baseline plus all candidate grids at 10 combinations
+  for the entire run. This corresponds to at most 50 CV fits and one refit per search
+  (at most five searches). Supported parameter values have estimator-specific bounds; unsupported
+  parameter names are rejected before fitting. Random forest searches bound trees to
+  500 estimators and depth 40; defaults use 100 estimators and depth 20. Linear model
+  iteration and regularization values are also bounded, and incompatible solver options
+  are refused.
 - LightGBM is in Area A's estimator list and the live planner prompt, but not on
   this allow-list yet. A plan that picks it fails in `search_and_fit` with a
   `ValueError` listing the allowed estimators.
@@ -330,6 +350,12 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   are not implemented.
 
 ## Changelog
+- 2026-11-26: add pre-profile positional split assignment; fit feature profiles and
+  numeric-text unit rules on development rows; score only the CV-selected winner and
+  baseline on the final set (ADR 0006)
+- 2026-11-27: validate supported CV/scoring and parameter options before fitting; bound
+  the combined run grid and estimator costs; use the accepted CV primary metric for
+  development selection (ADR 0007)
 - 2026-09-29: scaffold created
 - 2026-10-14: fixed docstring line length in tools.py
 - 2026-10-14: filled in owner details, purpose, files, and registry interface

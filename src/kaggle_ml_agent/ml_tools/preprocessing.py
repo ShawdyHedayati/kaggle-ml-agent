@@ -13,6 +13,7 @@ from __future__ import annotations
 import warnings
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
@@ -168,6 +169,38 @@ def _can_stratify(y: pd.Series, test_size: float) -> str | None:
     return None
 
 
+def assign_split_positions(
+    df: pd.DataFrame,
+    target_column: str,
+    task: TaskType | None = None,
+    test_size: float = DEFAULT_TEST_SIZE,
+    seed: int = DEFAULT_SEED,
+) -> tuple[list[int], list[int]]:
+    """Assign rows before feature profiling, using only target values for stratification.
+
+    Positional indices remain unambiguous when the input DataFrame has duplicate index
+    labels. Missing targets are omitted from both partitions.
+    """
+    if target_column not in df:
+        raise ValueError(f"Target '{target_column}' is not in the data.")
+    y = df[target_column]
+    positions = np.flatnonzero(y.notna().to_numpy())
+    y = y.iloc[positions]
+    if len(positions) < 4:
+        raise ValueError(f"Only {len(positions)} rows have a target; need at least 4 to split.")
+    inferred_classification = not pd.api.types.is_numeric_dtype(y) or y.nunique() == 2
+    if pd.api.types.is_numeric_dtype(y) and pd.api.types.is_integer_dtype(y) and y.nunique() <= 10:
+        inferred_classification = True
+    classification = (
+        task is TaskType.CLASSIFICATION if task is not None else inferred_classification
+    )
+    stratify = y if classification and _can_stratify(y, test_size) is None else None
+    train, test = train_test_split(
+        positions, test_size=test_size, random_state=seed, stratify=stratify
+    )
+    return train.tolist(), test.tolist()
+
+
 @register_tool("split_data")
 def split_data(
     df: pd.DataFrame,
@@ -175,6 +208,7 @@ def split_data(
     test_size: float = DEFAULT_TEST_SIZE,
     seed: int = DEFAULT_SEED,
     stratify: bool | None = None,
+    assigned_positions: tuple[list[int], list[int]] | None = None,
 ) -> DataSplit:
     """Split features and target into train and test sets with a recorded policy.
 
@@ -187,6 +221,9 @@ def split_data(
         test_size: Fraction of rows held out for the test set.
         seed: `random_state` for the split (NFR-004).
         stratify: Force stratification on or off. None means "classification only".
+        assigned_positions: Optional fixed (train, test) positional membership chosen
+            before profiling. Positions refer to rows in `df` and missing-target rows
+            are excluded.
 
     Returns:
         A `DataSplit` holding the four frames and a `SplitSummary`.
@@ -216,9 +253,18 @@ def split_data(
     stratified = want and problem is None
     note = f"not stratified: {problem}" if problem else None
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=seed, stratify=y if stratified else None
-    )
+    if assigned_positions is None:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=seed, stratify=y if stratified else None
+        )
+    else:
+        train_positions, test_positions = assigned_positions
+        X_train = df.iloc[train_positions].loc[:, features]
+        X_test = df.iloc[test_positions].loc[:, features]
+        y_train = df.iloc[train_positions][framing.target_column]
+        y_test = df.iloc[test_positions][framing.target_column]
+        if X_train.empty:
+            raise ValueError("The fixed development split has no training rows.")
     summary = SplitSummary(
         target_column=framing.target_column,
         task_type=framing.task_type,

@@ -6,7 +6,7 @@ Requirements: FR-6.1, FR-008, FR-014, FR-016.
 Gates (each returns models.SupervisorReview):
     1. plan: validates plan structure.
     2. pre_execution: file path and target column exist (deterministic, no LLM).
-    3. outcome: checks step metrics; requests retry on error or R^2 < 0.
+    3. outcome: checks final metrics and returns a terminal accept/reject.
     4. final_answer: validates the final report before display.
 
 Deterministic checks run first. The LLM may add critique but cannot override a
@@ -16,11 +16,16 @@ failed deterministic check (NFR-003).
 from __future__ import annotations
 
 import csv
-import math
-from collections.abc import Mapping, Sequence, Sized
+from collections.abc import Sequence
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from sklearn.metrics import get_scorer
+
+from kaggle_ml_agent.ml_tools.modeling import (
+    MAX_RUN_PARAM_COMBINATIONS,
+    validate_param_grid,
+)
 
 from .llm_models import NEEDS_SCALING, ExecutionPlan
 from .models import Decision, RunConfig, SupervisorReview, TaskType
@@ -42,17 +47,6 @@ _REGRESSION_ERROR_METRICS = {
     "neg_root_mean_squared_error",
     "neg_mean_squared_error",
 }
-
-
-def _grid_size(param_grid: Mapping[str, Sized]) -> int:
-    """How many fits the grid asks for.
-
-    GridSearchCV multiplies the value lists, so 2 params with 4 values each is
-    16 fits and not 2.
-    """
-    if not param_grid:
-        return 1
-    return math.prod(len(v) for v in param_grid.values())
 
 
 def _grades_on_rare_class(scorer: str) -> bool:
@@ -86,6 +80,12 @@ def _metrics_fit_task(plan: ExecutionPlan, imbalanced: bool = False) -> str | No
             return "Regression plan has no MAE or RMSE in cv.scoring"
         if "r2" not in scoring:
             return "Regression plan has no r2 in cv.scoring"
+        if plan.cv.scoring[0] not in {
+            "neg_mean_absolute_error",
+            "neg_root_mean_squared_error",
+            "r2",
+        }:
+            return f"Regression plan picks the winner on unsupported metric {plan.cv.scoring[0]}"
         return None
 
     if "accuracy" not in scoring:
@@ -116,6 +116,19 @@ def review_plan(
     evidence: list[str] = []
     recommendations: list[str] = []
 
+    if plan.framing.task_type is not profile.task_type:
+        evidence.append(
+            f"Plan task is {plan.framing.task_type.value}, profile task is "
+            f"{profile.task_type.value}"
+        )
+        recommendations.append(f"Set framing.task_type={profile.task_type.value}")
+    if plan.framing.target_column != profile.target_column:
+        evidence.append(
+            f"Plan target is {plan.framing.target_column!r}, but the requested target is "
+            f"{profile.target_column!r}"
+        )
+        recommendations.append(f"Set framing.target_column={profile.target_column!r}")
+
     # FR-007. The Literal type stops a nonsense baseline name but not a
     # DummyClassifier on a regression task.
     wants = "DummyRegressor" if plan.framing.task_type is TaskType.REGRESSION else "DummyClassifier"
@@ -141,6 +154,36 @@ def review_plan(
         if candidate.estimator not in supported and candidate.estimator not in wrong:
             evidence.append(f"Area C can't fit {candidate.estimator} yet")
             recommendations.append(f"Pick from {', '.join(supported)}")
+    names = [candidate.estimator for candidate in plan.candidates]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        evidence.append(f"Candidate estimators are duplicated: {duplicates}")
+        recommendations.append("Keep each candidate estimator once")
+
+    if plan.cv.strategy == "GroupKFold":
+        evidence.append("GroupKFold is unsupported because the plan provides no group column")
+        recommendations.append("Use KFold or StratifiedKFold until a group feature is configured")
+    if plan.cv.search_method != "GridSearchCV":
+        evidence.append(
+            f"cv.search_method {plan.cv.search_method} is not supported by the executor"
+        )
+        recommendations.append("Set cv.search_method=GridSearchCV")
+    if len(plan.cv.scoring) != len(set(plan.cv.scoring)):
+        evidence.append("cv.scoring contains duplicate metrics")
+        recommendations.append("List each scoring metric once")
+    for scorer in plan.cv.scoring:
+        try:
+            get_scorer(scorer)
+        except ValueError:
+            evidence.append(f"cv.scoring contains unsupported sklearn scorer {scorer!r}")
+            recommendations.append("Use the scoring metrics prescribed by deterministic policy")
+            break
+    if plan.cv.max_param_combinations < 1:
+        evidence.append("cv.max_param_combinations must be at least 1")
+        recommendations.append("Set a positive per-candidate combination cap")
+    if plan.cv.strategy == "StratifiedKFold" and task is TaskType.REGRESSION:
+        evidence.append("StratifiedKFold only applies to classification")
+        recommendations.append("Use KFold")
 
     # The rule the Sprint 0 spike turned up. llama3.1:8b picked plain KFold on
     # an 11% positive class in 15 of 20 plans and every one passed validation.
@@ -161,14 +204,57 @@ def review_plan(
 
     # FR-4.1. The schema caps max_param_combinations but not the grid itself,
     # so count the actual grid.
+    feature_names = set(profile.numeric_columns) | set(profile.categorical_columns)
+    excluded = plan.framing.excluded_columns
+    retained_features = feature_names - set(excluded)
+    if not retained_features:
+        evidence.append("Feature exclusions remove every usable profile feature")
+        recommendations.append("Keep at least one usable feature")
+    total_combinations = 1  # The dummy baseline is an actual CV search and refit.
     for candidate in plan.candidates:
-        size = _grid_size(candidate.param_grid)
+        try:
+            size = validate_param_grid(candidate.estimator, task, candidate.param_grid)
+        except ValueError as exc:
+            evidence.append(f"{candidate.estimator} parameters are invalid: {exc}")
+            recommendations.append(f"Correct the {candidate.estimator} param_grid")
+            continue
+        max_features = candidate.param_grid.get(
+            "max_features", candidate.param_grid.get("model__max_features", [])
+        )
+        if any(type(value) is int and value > len(retained_features) for value in max_features):
+            evidence.append(
+                f"{candidate.estimator}.max_features exceeds the "
+                f"{len(retained_features)} retained features"
+            )
+            recommendations.append(
+                "Set max_features no higher than the plan's retained feature count"
+            )
+        total_combinations += size
         if size > plan.cv.max_param_combinations:
             evidence.append(
                 f"{candidate.estimator} grid is {size} combinations, over the "
                 f"cap of {plan.cv.max_param_combinations}"
             )
             recommendations.append(f"Trim the {candidate.estimator} param_grid")
+    if total_combinations > MAX_RUN_PARAM_COMBINATIONS:
+        evidence.append(
+            f"Plan requires {total_combinations} total parameter combinations including "
+            f"the baseline; the run-wide budget is {MAX_RUN_PARAM_COMBINATIONS}"
+        )
+        recommendations.append(
+            "Reduce candidate grids so the baseline and candidates fit the run budget"
+        )
+
+    if len(excluded) != len(set(excluded)):
+        evidence.append("framing.excluded_columns contains duplicates")
+        recommendations.append("List each feature exclusion once")
+    invalid_exclusions = sorted(set(excluded) - feature_names)
+    if invalid_exclusions:
+        evidence.append(f"Feature exclusions are not profile features: {invalid_exclusions}")
+        recommendations.append("Remove unknown exclusions and exclude only profiled features")
+    if plan.framing.target_column in excluded:
+        evidence.append("The target column cannot be listed as an excluded feature")
+        recommendations.append("Remove the target from framing.excluded_columns")
 
     # FR-010. The reason is only worth recording if it matches the decision.
     scaling_needed = any(c.estimator in NEEDS_SCALING for c in plan.candidates)
@@ -182,6 +268,18 @@ def review_plan(
             f"Plan seed is {plan.split.random_state} but the run is configured with {config.seed}"
         )
         recommendations.append(f"Set split.random_state={config.seed}")
+    if plan.split.test_size != 0.2:
+        evidence.append(
+            f"Plan test_size is {plan.split.test_size}, but this workflow fixes it at 0.2"
+        )
+        recommendations.append("Set split.test_size=0.2")
+    expected_stratify = task is TaskType.CLASSIFICATION
+    if plan.split.stratify != expected_stratify:
+        evidence.append(
+            f"Plan stratify={plan.split.stratify} disagrees with the fixed "
+            f"{task.value} split policy"
+        )
+        recommendations.append(f"Set split.stratify={expected_stratify}")
 
     problem = _metrics_fit_task(plan, imbalanced)
     if problem:
@@ -362,6 +460,19 @@ class EvaluationInput(BaseModel):
         return next((m.value for m in self.metrics if m.name == name), None)
 
 
+class DevelopmentReviewInput(BaseModel):
+    """Selection evidence available before final evaluation.
+
+    This boundary deliberately has no test metrics, labels, or predictions. Winner
+    selection consumes this model rather than `EvaluationInput`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    estimator: str
+    cv_scores: dict[str, CVScoreInput] = Field(default_factory=dict)
+
+
 # Test metrics FR-5.1 asks for.
 REQUIRED_METRICS: dict[TaskType, tuple[str, ...]] = {
     TaskType.REGRESSION: ("mae", "rmse", "r2"),
@@ -394,13 +505,27 @@ def _metric_problems(report: EvaluationInput) -> list[str]:
 
 
 def _best(
-    candidates: Sequence[EvaluationInput], metric: str
-) -> tuple[EvaluationInput, float] | None:
-    """Pick the candidate with the highest compare metric, skipping blanks."""
-    scored = [(c, v) for c in candidates if (v := c.value(metric)) is not None]
+    candidates: Sequence[DevelopmentReviewInput], metric: str
+) -> tuple[DevelopmentReviewInput, float] | None:
+    """Pick the highest development CV mean; plan order breaks exact ties."""
+    scored = [
+        (candidate, score.mean)
+        for candidate in candidates
+        if (score := candidate.cv_scores.get(metric)) is not None
+    ]
     if not scored:
         return None
     return max(scored, key=lambda pair: pair[1])
+
+
+def _development_best(
+    candidates: Sequence[EvaluationInput], metric: str
+) -> tuple[DevelopmentReviewInput, float] | None:
+    """Build CV-only review values before ranking evaluated candidate records."""
+    inputs = [
+        DevelopmentReviewInput(estimator=c.estimator, cv_scores=c.cv_scores) for c in candidates
+    ]
+    return _best(inputs, metric)
 
 
 def review_outcome(
@@ -413,8 +538,8 @@ def review_outcome(
 ) -> SupervisorReview:
     """FR-6.1 gate 3. Runs after evaluate, before anything is reported.
 
-    `errors` is any step error the graph caught. Problems give REVISE until
-    config.max_iterations is used up, then REJECT, same as the plan gate.
+    `errors` is any step error the harness caught. Any finding returns REJECT because
+    final evaluation is terminal and must never route back to planning.
     """
     evidence: list[str] = []
     recommendations: list[str] = []
@@ -422,7 +547,7 @@ def review_outcome(
 
     for error in errors:
         evidence.append(f"Step error: {error}")
-        recommendations.append("Retry the failed step")
+        recommendations.append("Fix the failed step before starting a new run")
 
     # Metrics from the wrong task aren't comparable.
     for report in (baseline, *candidates):
@@ -453,8 +578,9 @@ def review_outcome(
             recommendations.append(f"Re-run evaluate for {report.estimator}")
 
     metric = _compare_metric(plan)
-    best = _best(candidates, metric)
-    base_score = baseline.value(metric)
+    best = _development_best(candidates, metric)
+    base_cv = baseline.cv_scores.get(metric)
+    base_score = base_cv.mean if base_cv is not None else baseline.value(metric)
 
     # Only compare on metrics where higher is better and evaluate reports them.
     # The plan gate already checks this, but a plan can reach here without it.
@@ -466,7 +592,16 @@ def review_outcome(
         evidence.append(f"No candidate has a {metric} to compare")
         recommendations.append("Re-run evaluate on the candidates")
     else:
-        model, score = best
+        selected, _development_score = best
+        model = next(
+            candidate for candidate in candidates if candidate.estimator == selected.estimator
+        )
+        score = model.value(metric)
+        base_score = baseline.value(metric)
+        if score is None:
+            evidence.append(f"Best candidate {model.estimator} has no final {metric} score")
+            recommendations.append("Inspect the final evaluation metrics")
+            score = float("nan")
         if base_score is None:
             evidence.append(f"Baseline {baseline.estimator} has no {metric} to compare")
             recommendations.append("Re-run evaluate on the baseline")
@@ -475,11 +610,16 @@ def review_outcome(
                 f"Best candidate {model.estimator} {metric} {score:.3f} doesn't beat "
                 f"{baseline.estimator} at {base_score:.3f}"
             )
-            recommendations.append("Revise the candidates or preprocessing")
-        # FR-6.1. Below 0 is worse than predicting the mean.
+            recommendations.append(
+                "Review the candidate and preprocessing choices before a new run"
+            )
+        # FR-6.1. A final regression R2 below 0 is a terminal failure. It does not
+        # feed back to the planner because ReviewResult has no replan edge.
         if task is TaskType.REGRESSION and score < 0:
             evidence.append(f"Best candidate {model.estimator} has test r2 {score:.3f}, below 0")
-            recommendations.append("Revise the candidates or preprocessing")
+            recommendations.append(
+                "Review the candidate and preprocessing choices before a new run"
+            )
         # Big swings between folds means it isn't generalizing. Skipped if not scored.
         cv = model.cv_scores.get(metric)
         if cv is not None and cv.std > FOLD_STD_LIMIT:
@@ -491,7 +631,13 @@ def review_outcome(
             recommendations.append("Try heavier regularization or a simpler model")
 
     if not evidence and best is not None and base_score is not None:
-        model, score = best
+        selected, _development_score = best
+        model = next(
+            candidate for candidate in candidates if candidate.estimator == selected.estimator
+        )
+        score = model.value(metric)
+        if score is None:
+            raise RuntimeError("The outcome gate accepted without a final candidate score")
         return SupervisorReview(
             gate="outcome",
             decision=Decision.ACCEPT,
@@ -502,19 +648,9 @@ def review_outcome(
             ],
         )
 
-    # max_iterations counts plan attempts, the same as the graph (state-machine.md).
-    if iteration + 1 >= config.max_iterations:
-        evidence.append(f"Revision budget spent (plan {iteration + 1} of {config.max_iterations})")
-        return SupervisorReview(
-            gate="outcome",
-            decision=Decision.REJECT,
-            evidence=evidence,
-            recommendations=recommendations,
-        )
-
     return SupervisorReview(
         gate="outcome",
-        decision=Decision.REVISE,
+        decision=Decision.REJECT,
         evidence=evidence,
         recommendations=recommendations,
     )
@@ -564,11 +700,15 @@ def offline_summary(
         ValueError: If no candidate or the baseline has a score to compare on.
     """
     metric = _compare_metric(plan)
-    best = _best(candidates, metric)
+    best = _development_best(candidates, metric)
     base_score = baseline.value(metric)
     if best is None or base_score is None:
         raise ValueError(f"Nothing to summarize: no {metric} to compare on")
-    model, score = best
+    selected, _development_score = best
+    model = next(candidate for candidate in candidates if candidate.estimator == selected.estimator)
+    score = model.value(metric)
+    if score is None:
+        raise ValueError(f"Nothing to summarize: selected model has no final {metric} score")
 
     target = plan.framing.target_column
     if plan.framing.task_type is TaskType.REGRESSION:
@@ -643,7 +783,7 @@ def review_final_answer(
             )
         recommendations.append(f"Lead with {metric}")
 
-    best = _best(candidates, metric)
+    best = _development_best(candidates, metric)
     if best is not None and summary.best_model != best[0].estimator:
         evidence.append(
             f"Summary calls {summary.best_model} the best, but {best[0].estimator} "

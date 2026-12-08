@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=PROVIDERS,
         default="none",
-        help="LLM backend. 'none' runs the deterministic planner (offline).",
+        help="Planner backend. 'none' runs offline. 'gemini' uses GEMINI_API_KEY.",
     )
     parser.add_argument(
         "--max-iterations", type=int, default=3, help="Cap on self-critique loop cycles."

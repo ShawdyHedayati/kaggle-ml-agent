@@ -9,7 +9,11 @@ from kaggle_ml_agent.agents.models import TaskType
 from kaggle_ml_agent.ml_tools.eda import profile_dataset
 from kaggle_ml_agent.ml_tools.framing import infer_task
 from kaggle_ml_agent.ml_tools.modeling import search_and_fit
-from kaggle_ml_agent.ml_tools.preprocessing import build_preprocessor, split_data
+from kaggle_ml_agent.ml_tools.preprocessing import (
+    assign_split_positions,
+    build_preprocessor,
+    split_data,
+)
 from kaggle_ml_agent.ml_tools.schemas import PreprocessingConfig, TaskInference
 
 
@@ -129,6 +133,18 @@ def test_split_is_reproducible_and_seeded():
 
     assert a.X_test.index.tolist() == b.X_test.index.tolist()
     assert a.X_test.index.tolist() != c.X_test.index.tolist()
+
+
+def test_assign_split_positions_handles_duplicate_indices_and_missing_targets():
+    df = _frame()
+    df.index = [i // 2 for i in range(len(df))]
+    df.iloc[0, df.columns.get_loc("y")] = np.nan
+
+    train, test = assign_split_positions(df, "y", TaskType.REGRESSION, seed=42)
+
+    assert set(train).isdisjoint(test)
+    assert len(train) + len(test) == int(df["y"].notna().sum())
+    assert max(train + test) < len(df)
 
 
 def test_classification_is_stratified():

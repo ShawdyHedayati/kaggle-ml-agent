@@ -28,8 +28,14 @@ folder ends up with:
 
 from __future__ import annotations
 
+import asyncio
+import csv
 import hashlib
+import importlib.metadata
 import json
+import os
+import platform
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -37,6 +43,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pandas as pd
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
 
 from kaggle_ml_agent import datasets
 from kaggle_ml_agent.agents.llm_models import ExecutionPlan
@@ -51,6 +58,7 @@ from kaggle_ml_agent.agents.models import (
 )
 from kaggle_ml_agent.agents.plan_generator import (
     ProfileInput,
+    agenerate_plan,
     generate_plan,
     profile_input_from,
 )
@@ -62,7 +70,7 @@ from kaggle_ml_agent.agents.supervisors import (
     review_pre_execution,
 )
 from kaggle_ml_agent.agents.supervisors import review_plan as plan_gate
-from kaggle_ml_agent.memory.jsonl_memory import JsonlRunStore
+from kaggle_ml_agent.memory.jsonl_memory import SNAPSHOT_FILE, JsonlRunStore
 from kaggle_ml_agent.memory.repository import RunStore
 from kaggle_ml_agent.ml_tools.eda import (
     SKEW_WARNING,
@@ -72,8 +80,18 @@ from kaggle_ml_agent.ml_tools.eda import (
 )
 from kaggle_ml_agent.ml_tools.framing import infer_task
 from kaggle_ml_agent.ml_tools.metrics import evaluate as evaluate_model
-from kaggle_ml_agent.ml_tools.modeling import ESTIMATORS, search_and_fit
-from kaggle_ml_agent.ml_tools.preprocessing import build_preprocessor, split_data
+from kaggle_ml_agent.ml_tools.modeling import (
+    ESTIMATORS,
+    MAX_RUN_PARAM_COMBINATIONS,
+    search_and_fit,
+    validate_param_grid,
+)
+from kaggle_ml_agent.ml_tools.preprocessing import (
+    DEFAULT_TEST_SIZE,
+    assign_split_positions,
+    build_preprocessor,
+    split_data,
+)
 from kaggle_ml_agent.ml_tools.schemas import (
     DatasetProfile,
     DataSplit,
@@ -90,8 +108,12 @@ MANIFEST_FILE = "manifest.json"
 # Tried in order. Plenty of Kaggle CSVs were saved by Excel on Windows (cp1252), and
 # latin-1 accepts any byte, so it is the last resort.
 ENCODINGS = ("utf-8-sig", "cp1252", "latin-1")
+MAX_DATASET_BYTES = datasets.MAX_CSV_BYTES
+MAX_DATASET_ROWS = 50_000
+MAX_DATASET_COLUMNS = 500
 SUMMARY_FILE = "summary.json"
 REPORT_FILE = "report.md"
+EVIDENCE_FILE = "evidence.json"
 
 # FR-023. What kind of problem stopped the run, so the user knows who has to act.
 FailureClass = Literal["input", "configuration", "model", "internal"]
@@ -181,6 +203,8 @@ class RunContext:
     errors: list[str] = field(default_factory=list)
     reports: dict[str, EvaluationReport] = field(default_factory=dict)
     outcome_review: SupervisorReview | None = None
+    assigned_positions: tuple[list[int], list[int]] | None = None
+    selected_estimator: str | None = None
 
     @property
     def config(self: RunContext) -> RunConfig:
@@ -276,16 +300,123 @@ def build_manifest(path: Path, source: str) -> dict[str, Any]:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
-    path.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
+    _write_text_atomic(path, json.dumps(data, indent=2, default=str) + "\n")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Replace a text artifact atomically after its contents are durable.
+
+    Args:
+        path: Final artifact path.
+        text: Complete UTF-8 content to publish.
+    """
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _build_evidence(ctx: RunContext, artifact_names: list[str]) -> dict[str, Any]:
+    """Build a provenance record after the listed run artifacts are final.
+
+    Args:
+        ctx: The finished run context.
+        artifact_names: Finalized files to bind by SHA-256.
+
+    Returns:
+        JSON-safe run provenance. The evidence file and append-only event log are
+        deliberately excluded from its own artifact digest map.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    lockfile = repo_root / "uv.lock"
+    try:
+        project_version = importlib.metadata.version("kaggle-ml-agent")
+    except importlib.metadata.PackageNotFoundError:
+        project_version = "unavailable"
+    input_info = ctx.summary.get("input", {})
+    execution = ctx.summary.get("execution", {})
+    results = ctx.summary.get("results", [])
+    try:
+        lock_digest = sha256_of(lockfile) if lockfile.is_file() else None
+    except OSError:
+        lock_digest = None
+    return {
+        "schema_version": 1,
+        "run_id": ctx.state.run_id,
+        "status": ctx.summary.get("status", "unavailable"),
+        "code_version": project_version,
+        "python_version": platform.python_version(),
+        "dependency_lock_sha256": lock_digest,
+        "input_sha256": input_info.get("sha256"),
+        "planner": {
+            "provider": ctx.config.provider,
+            "requested_model": ctx.summary.get("planner_model"),
+            "resolved_model_version": ctx.summary.get("planner_model_version", "unavailable"),
+            "calls": ctx.summary.get("planner_calls", []),
+        },
+        "reproducibility": {
+            "seed": ctx.config.seed,
+            "split": execution.get("split"),
+            "effective_plan": {
+                "plan": ctx.summary.get("plan"),
+                "selection": ctx.summary.get("selection"),
+                "execution": execution,
+            },
+        },
+        "development_metrics": {row["model"]: row.get("cv_mean", {}) for row in results},
+        "final_test_metrics": {row["model"]: row.get("test", {}) for row in results},
+        "artifacts": {
+            name: sha256_of(ctx.run_dir / name)
+            for name in artifact_names
+            if (ctx.run_dir / name).is_file()
+        },
+    }
 
 
 def _read_csv(path: Path) -> tuple[pd.DataFrame, str]:
-    """Load the CSV with the first encoding in `ENCODINGS` that fits it."""
+    """Check the configured CSV envelope, then load the first supported encoding."""
+    size = path.stat().st_size
+    if size > MAX_DATASET_BYTES:
+        raise StageError(
+            "input",
+            f"CSV is {size} bytes; the limit is {MAX_DATASET_BYTES} bytes. Use a smaller file.",
+        )
     for encoding in ENCODINGS:
         try:
+            with path.open(encoding=encoding, newline="") as handle:
+                reader = csv.reader(handle, skipinitialspace=True)
+                header = next(reader, [])
+                if len(header) > MAX_DATASET_COLUMNS:
+                    raise StageError(
+                        "input",
+                        f"CSV has {len(header)} columns; the limit is {MAX_DATASET_COLUMNS}.",
+                    )
+                for rows, _ in enumerate(reader, start=1):
+                    if rows > MAX_DATASET_ROWS:
+                        raise StageError(
+                            "input",
+                            f"CSV has more than {MAX_DATASET_ROWS} rows; use a smaller dataset.",
+                        )
             return load_csv(path, encoding=encoding), encoding
         except UnicodeDecodeError:
             continue
+        except csv.Error as exc:
+            raise StageError("input", f"Could not parse {path.name}: {exc}") from exc
         except (ValueError, pd.errors.ParserError) as exc:
             raise StageError("input", f"Could not read {path.name}: {exc}") from exc
     raise StageError("input", f"Could not read {path.name}: unknown text encoding")
@@ -319,6 +450,15 @@ def ingest(ctx: RunContext) -> None:
                 "file": path.name,
             },
         )
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise StageError("input", f"Could not inspect {path.name}: {exc}") from exc
+    if size > MAX_DATASET_BYTES:
+        raise StageError(
+            "input",
+            f"CSV is {size} bytes; the limit is {MAX_DATASET_BYTES} bytes. Use a smaller file.",
+        )
     manifest = build_manifest(path, config.dataset)
     manifest.update(
         kind=resolved.source,
@@ -339,20 +479,37 @@ def ingest(ctx: RunContext) -> None:
 
 
 def profile(ctx: RunContext) -> None:
-    """Profile the data, converting numbers stored as text first (FR-003, FR-004)."""
+    """Lock row membership, then profile only development rows (FR-003, FR-004)."""
     df = _need(ctx.df, "The data")
     target = ctx.config.target
+    if target is not None:
+        try:
+            ctx.assigned_positions = assign_split_positions(
+                df, target, ctx.config.task, DEFAULT_TEST_SIZE, ctx.config.seed
+            )
+        except ValueError as exc:
+            raise StageError("input", str(exc)) from exc
+        development = df.iloc[ctx.assigned_positions[0]]
+    else:
+        # Target clarification happens in frame_task; no feature-derived decision is
+        # made before the user supplies it.
+        development = df
     try:
-        result = profile_dataset(df, target=target)
+        result = profile_dataset(development, target=target)
         # Numbers stored as text ("$161,000") are converted once, then profiled again.
         if result.numeric_like_text_columns:
-            df, reports = coerce_numeric_columns(df, result.numeric_like_text_columns)
+            _, fit_reports = coerce_numeric_columns(development, result.numeric_like_text_columns)
+            fitted_units: dict[str, str | None] = {r.column: r.unit or "" for r in fit_reports}
+            df, reports = coerce_numeric_columns(
+                df, result.numeric_like_text_columns, units=fitted_units
+            )
             ctx.emit(
                 "tool_call",
                 {"tool": "coerce_numeric_columns", "reports": [r.model_dump() for r in reports]},
             )
             ctx.summary["coerced_columns"] = [r.model_dump() for r in reports]
-            result = profile_dataset(df, target=target)
+            development = df.iloc[ctx.assigned_positions[0]] if ctx.assigned_positions else df
+            result = profile_dataset(development, target=target)
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
     ctx.emit(
@@ -401,25 +558,77 @@ def frame_task(ctx: RunContext) -> None:
     ctx.framing = framing
 
 
+async def _gemini_plan(ctx: RunContext, profile: ProfileInput) -> ExecutionPlan:
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise StageError("configuration", "Set GEMINI_API_KEY in .env to use --provider gemini.")
+    model_name = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-latest"
+    run_metadata: dict[str, str | None] = {}
+    try:
+        async with GoogleProvider(api_key=api_key) as provider:
+            proposal = await agenerate_plan(
+                profile,
+                ctx.config,
+                feedback=ctx.state.validation_critique_log,
+                model=GoogleModel(model_name, provider=provider),
+                run_metadata=run_metadata,
+            )
+    except ModelHTTPError as exc:
+        status = exc.status_code
+        if status in (401, 403, 404):
+            raise StageError(
+                "configuration",
+                f"Gemini returned HTTP {status}. Check GEMINI_API_KEY and GEMINI_MODEL.",
+            ) from exc
+        raise StageError("model", f"Gemini planning failed with HTTP {status}.") from exc
+    except ModelAPIError as exc:
+        raise StageError(
+            "model", "Could not complete a request to Gemini. Check your connection."
+        ) from exc
+    except UnexpectedModelBehavior as exc:
+        raise StageError("model", "Gemini did not return a valid execution plan.") from exc
+    ctx.summary["planner_model"] = model_name
+    resolved_version = run_metadata.get("resolved_model_version", "unavailable")
+    ctx.summary["planner_model_version"] = resolved_version
+    ctx.summary.setdefault("planner_calls", []).append(
+        {"requested_model": model_name, "resolved_model_version": resolved_version}
+    )
+    return proposal
+
+
 def plan(ctx: RunContext) -> None:
-    """Build the planner input and the plan (Area A, offline with `--provider none`)."""
+    """Build a typed plan from the profile using the selected planner."""
     config = ctx.config
     planner_input = profile_input_from(
         _need(ctx.profile, "The profile"), _need(ctx.framing, "The framing")
     )
-    try:
+    if config.provider == "gemini":
+        result = asyncio.run(_gemini_plan(ctx, planner_input))
+    elif config.provider == "none":
         result = generate_plan(planner_input, config)
-    except NotImplementedError as exc:
+    else:
         raise StageError(
             "configuration",
-            f"--provider {config.provider} can't run from the CLI yet. Use --provider none.",
-        ) from exc
+            f"--provider {config.provider} is unavailable. Use --provider none or gemini.",
+        )
     ctx.emit("tool_call", {"tool": "generate_plan", "plan": result.model_dump(mode="json")})
     ctx.summary["plan"] = {
         "baseline": result.baseline,
         "candidates": [c.estimator for c in result.candidates],
+        "candidate_options": [
+            {"estimator": c.estimator, "param_grid": c.param_grid} for c in result.candidates
+        ],
         "cv": f"{result.cv.strategy}, {result.cv.n_splits} folds",
+        "cv_options": result.cv.model_dump(mode="json"),
         "scoring": result.cv.scoring,
+        "search_method": result.cv.search_method,
+        "max_param_combinations_per_candidate": result.cv.max_param_combinations,
+        "split": result.split.model_dump(mode="json"),
+        "preprocessing": result.preprocessing.model_dump(mode="json"),
+        "excluded_columns": result.framing.excluded_columns,
     }
     ctx.planner_input, ctx.plan = planner_input, result
 
@@ -465,27 +674,103 @@ def prepare_and_search(ctx: RunContext) -> None:
     """Split, build the preprocessor, and fit the baseline and each candidate (Area C)."""
     framing = _need(ctx.framing, "The framing")
     current = _need(ctx.plan, "The plan")
+    excluded = set(current.framing.excluded_columns)
+    effective_framing = framing.model_copy(
+        update={
+            "numeric_columns": [c for c in framing.numeric_columns if c not in excluded],
+            "categorical_columns": [c for c in framing.categorical_columns if c not in excluded],
+        }
+    )
+    if not effective_framing.numeric_columns and not effective_framing.categorical_columns:
+        raise StageError(
+            "input", "The plan excludes every usable feature; keep at least one feature."
+        )
+    combinations = 1
+    for candidate in current.candidates:
+        try:
+            combinations += validate_param_grid(
+                candidate.estimator, framing.task_type, candidate.param_grid
+            )
+        except ValueError as exc:
+            raise StageError(
+                "input", f"Rejected plan before fitting: {candidate.estimator}: {exc}"
+            ) from exc
+    if combinations > MAX_RUN_PARAM_COMBINATIONS:
+        raise StageError(
+            "input",
+            f"Rejected plan before fitting: {combinations} parameter combinations including "
+            f"the baseline exceed the run-wide budget of {MAX_RUN_PARAM_COMBINATIONS}.",
+        )
     target_transform = _target_transform(_need(ctx.profile, "The profile"), framing)
     ctx.summary["target_transform"] = target_transform
     if target_transform != "none":
         ctx.emit("decision", {"target_transform": target_transform, "reason": "skewed target"})
     options = current.preprocessing.model_dump(exclude={"scaling_reason"})
     preprocessor = build_preprocessor(
-        framing.numeric_columns, framing.categorical_columns, PreprocessingConfig(**options)
+        effective_framing.numeric_columns,
+        effective_framing.categorical_columns,
+        PreprocessingConfig(**options),
     )
     try:
         # True means "stratify if possible"; split_data falls back with a note.
         split = split_data(
             _need(ctx.df, "The data"),
-            framing,
+            effective_framing,
             test_size=current.split.test_size,
             seed=current.split.random_state,
             stratify=None if current.split.stratify else False,
+            assigned_positions=ctx.assigned_positions,
         )
     except ValueError as exc:
         raise StageError("input", str(exc)) from exc
     ctx.emit("tool_call", {"tool": "split_data", **split.summary.model_dump(mode="json")})
     ctx.summary["split"] = split.summary.model_dump(mode="json")
+    ctx.summary["execution"] = {
+        "split": {
+            "test_size": split.summary.test_size,
+            "random_state": split.summary.random_state,
+            "stratified": split.summary.stratified,
+            "n_train": split.summary.n_train,
+            "n_test": split.summary.n_test,
+            "features": split.summary.feature_columns,
+        },
+        "cv_strategy": current.cv.strategy,
+        "cv_folds": current.cv.n_splits,
+        "search_method": current.cv.search_method,
+        "planned_combinations": combinations,
+        "planned_searches": 1 + len(current.candidates),
+        "combination_budget": MAX_RUN_PARAM_COMBINATIONS,
+        "planned_cv_fits": combinations * current.cv.n_splits,
+        "planned_refits": 1 + len(current.candidates),
+        "charged_combinations": 0,
+        "charged_cv_fits": 0,
+        "charged_refits": 0,
+        "completed_combinations": 0,
+        "completed_cv_fits": 0,
+        "completed_refits": 0,
+        "searches_started": 0,
+        "searches_succeeded": 0,
+        "fit_accounting_policy": (
+            "Charge each search its full planned combinations times folds plus one refit; "
+            "failed searches retain the full reservation."
+        ),
+        "preprocessing": current.preprocessing.model_dump(mode="json"),
+        "excluded_columns": current.framing.excluded_columns,
+    }
+    if current.cv.strategy == "StratifiedKFold":
+        class_counts = split.y_train.value_counts()
+        if class_counts.empty or int(class_counts.min()) < current.cv.n_splits:
+            raise StageError(
+                "input",
+                f"StratifiedKFold with {current.cv.n_splits} folds needs at least "
+                f"{current.cv.n_splits} development rows per class; no model was fitted.",
+            )
+    elif split.summary.n_train < current.cv.n_splits:
+        raise StageError(
+            "input",
+            f"KFold with {current.cv.n_splits} folds needs at least "
+            f"{current.cv.n_splits} development rows; no model was fitted.",
+        )
 
     fitted: dict[str, FittedModel] = {}
     errors: list[str] = []
@@ -496,6 +781,13 @@ def prepare_and_search(ctx: RunContext) -> None:
             ctx.emit("warning", {"estimator": name, "reason": errors[-1]})
             continue
         try:
+            requested_combinations = validate_param_grid(name, framing.task_type, grid)
+            ctx.summary["execution"]["charged_combinations"] += requested_combinations
+            ctx.summary["execution"]["charged_cv_fits"] += (
+                requested_combinations * current.cv.n_splits
+            )
+            ctx.summary["execution"]["charged_refits"] += 1
+            ctx.summary["execution"]["searches_started"] += 1
             model = search_and_fit(
                 split,
                 preprocessor,
@@ -505,22 +797,54 @@ def prepare_and_search(ctx: RunContext) -> None:
                 scoring=current.cv.scoring,
                 max_combinations=current.cv.max_param_combinations,
                 target_transform=target_transform,
+                cv_strategy=current.cv.strategy,
             )
         except ValueError as exc:
             errors.append(f"{name}: {exc}")
             ctx.emit("warning", {"estimator": name, "reason": str(exc)})
             continue
+        if model.result.n_combinations != requested_combinations:
+            raise StageError(
+                "internal", "Executor combination count differs from the validated plan."
+            )
+        ctx.summary["execution"]["searches_succeeded"] += 1
+        ctx.summary["execution"]["completed_combinations"] += model.result.n_combinations
+        ctx.summary["execution"]["completed_cv_fits"] += (
+            model.result.n_combinations * model.result.cv_folds
+        )
+        ctx.summary["execution"]["completed_refits"] += 1
         fitted[name] = model
         ctx.emit("tool_call", {"tool": "search_and_fit", **model.result.model_dump(mode="json")})
     if current.baseline not in fitted:
         raise StageError("model", f"The baseline {current.baseline} could not be fitted: {errors}")
+    metric = current.cv.scoring[0].removeprefix("neg_")
+    metric = {"mean_absolute_error": "mae", "root_mean_squared_error": "rmse"}.get(metric, metric)
+    candidates = [c.estimator for c in current.candidates if c.estimator in fitted]
+    scored = [
+        (name, fitted[name].result.cv_scores[metric].mean)
+        for name in candidates
+        if metric in fitted[name].result.cv_scores
+    ]
+    if scored:
+        # Preserve the first planned candidate on an exact tie.
+        choose = min if metric in {"mae", "rmse"} else max
+        ctx.selected_estimator = choose(scored, key=lambda pair: pair[1])[0]
+    ctx.summary["selection"] = {
+        "method": "development_cv",
+        "metric": metric,
+        "estimator": ctx.selected_estimator,
+    }
     ctx.split, ctx.fitted, ctx.errors = split, fitted, errors
 
 
 def evaluate(ctx: RunContext) -> None:
-    """Score every fitted model on the test set (FR-014)."""
+    """Score the CV-locked winner and dummy baseline on the final test set (FR-014)."""
     split = _need(ctx.split, "The split")
-    reports = {name: evaluate_model(model, split) for name, model in ctx.fitted.items()}
+    baseline = _need(ctx.plan, "The plan").baseline
+    names: list[str] = [baseline]
+    if ctx.selected_estimator is not None:
+        names.append(ctx.selected_estimator)
+    reports = {name: evaluate_model(ctx.fitted[name], split) for name in names}
     for report in reports.values():
         payload = report.model_dump(mode="json")
         ctx.emit("metric", payload)
@@ -542,6 +866,14 @@ def _evaluation_inputs(
     return baseline, candidates
 
 
+def _selected_plan(ctx: RunContext) -> ExecutionPlan:
+    """Narrow outcome/final-answer checks to the model actually scored on the test set."""
+    current = _need(ctx.plan, "The plan")
+    selected = ctx.selected_estimator
+    candidates = [c for c in current.candidates if c.estimator == selected]
+    return current.model_copy(update={"candidates": candidates})
+
+
 def review_result(ctx: RunContext) -> Decision:
     """Outcome gate (Area A) on the evaluated models."""
     baseline, candidates = _evaluation_inputs(ctx)
@@ -549,7 +881,7 @@ def review_result(ctx: RunContext) -> Decision:
         review_outcome(
             candidates,
             baseline,
-            _need(ctx.plan, "The plan"),
+            _selected_plan(ctx),
             ctx.config,
             ctx.state.current_iteration,
             ctx.errors,
@@ -561,7 +893,7 @@ def review_result(ctx: RunContext) -> Decision:
 
 def persist(ctx: RunContext) -> Decision:
     """Write the final summary and check it with the final answer gate (FR-6.1, FR-016)."""
-    current = _need(ctx.plan, "The plan")
+    current = _selected_plan(ctx)
     baseline, candidates = _evaluation_inputs(ctx)
     summary = offline_summary(candidates, baseline, current, warnings=ctx.errors)
     review = ctx.review(
@@ -616,8 +948,7 @@ def _run_linear(ctx: RunContext) -> RunOutcome:
     for name, stage in STAGES:
         ctx.enter(name)
         decision = stage(ctx)
-        # The offline planner returns the same plan every time, so a revise can't be
-        # fixed by planning again. The run ends with the gate's evidence instead.
+        # The linear runner makes one pass. The graph handles bounded replanning.
         if decision is not None and decision is not Decision.ACCEPT:
             return RunOutcome.REJECTED
     return RunOutcome.COMPLETED
@@ -702,6 +1033,7 @@ def render_report(summary: dict[str, Any]) -> str:
             "## Plan",
             f"- Baseline {plan['baseline']}, candidates {', '.join(plan['candidates'])}",
             f"- CV: {plan['cv']}, scoring {', '.join(plan['scoring'])}",
+            f"- Candidate parameters: `{json.dumps(plan['candidate_options'], sort_keys=True)}`",
             *(
                 [
                     f"- Target: fit on log1p({summary['framing']['target']}) because it's "
@@ -710,6 +1042,33 @@ def render_report(summary: dict[str, Any]) -> str:
                 if summary.get("target_transform") == "log1p"
                 else []
             ),
+            "",
+        ]
+
+    if execution := summary.get("execution"):
+        split = execution["split"]
+        lines += [
+            "## Execution",
+            f"- Split: {split['n_train']} development rows and {split['n_test']} final test rows "
+            f"({split['test_size']:.0%} holdout), seed {split['random_state']}, "
+            f"stratified={split['stratified']}",
+            f"- Search: {execution['search_method']}, {execution['cv_strategy']} with "
+            f"{execution['cv_folds']} folds; {execution['charged_combinations']} of "
+            f"{execution['combination_budget']} combinations charged, "
+            f"{execution['charged_cv_fits']} CV fits and "
+            f"{execution['charged_refits']} refits charged",
+            f"- Completed searches: {execution['completed_combinations']} combinations, "
+            f"{execution['completed_cv_fits']} CV fits, "
+            f"{execution['completed_refits']} refits",
+            f"- Searches started/succeeded: {execution['searches_started']}/"
+            f"{execution['searches_succeeded']}",
+            f"- Features used: {', '.join(split['features'])}",
+            *(
+                [f"- Plan exclusions applied: {', '.join(execution['excluded_columns'])}"]
+                if execution["excluded_columns"]
+                else []
+            ),
+            f"- Fit accounting: {execution['fit_accounting_policy']}",
             "",
         ]
     if results := summary.get("results"):
@@ -723,6 +1082,13 @@ def render_report(summary: dict[str, Any]) -> str:
             name = f"{row['model']} (baseline)" if row["is_baseline"] else row["model"]
             lines.append(f"| {name} | " + " | ".join(_fmt(row["test"][m]) for m in metrics) + " |")
         lines += [""]
+    if evidence_file := summary.get("evidence_file"):
+        lines += [
+            "## Reproducibility evidence",
+            f"- Verify the input and finalized artifact digests in `{evidence_file}`.",
+            "- The evidence file and append-only event log are not self-hashed.",
+            "",
+        ]
     for review in summary.get("reviews", []):
         lines += [f"## Gate: {review['gate']} ({review['decision']})"]
         lines += [f"- {e}" for e in review["evidence"]]
@@ -753,7 +1119,7 @@ def run(
     downloader: datasets.Downloader = datasets.kaggle_download,
     runner: Runner = "linear",
 ) -> RunResult:
-    """Run the deterministic pipeline once, end to end, and write the artifacts.
+    """Run the pipeline once, end to end, and write the artifacts.
 
     Args:
         config: The user's inputs.
@@ -798,14 +1164,23 @@ def run(
         except Exception as exc:
             # Anything unexpected is still recorded, as an internal failure (FR-023).
             state.outcome = RunOutcome.FAILED
-            message = f"{type(exc).__name__}: {exc}"
+            message = f"Unexpected {type(exc).__name__} during {state.current_stage}."
             ctx.summary.update(failure_class="internal", message=message)
             ctx.emit("warning", {"failure_class": "internal", "error": message})
         ctx.summary["status"] = status
         ctx.summary["stages"] = [h["stage"] for h in state.state_history]
         # Keep the paused node the graph saved, so resume knows where to restart.
         store.save_snapshot(state, store.load_pending(run_id))
+        ctx.summary["evidence_file"] = EVIDENCE_FILE
         _write_json(ctx.run_dir / SUMMARY_FILE, ctx.summary)
-        (ctx.run_dir / REPORT_FILE).write_text(render_report(ctx.summary), encoding="utf-8")
-        ctx.emit("artifact", {"files": [SUMMARY_FILE, REPORT_FILE]})
+        _write_text_atomic(ctx.run_dir / REPORT_FILE, render_report(ctx.summary))
+        evidence = _build_evidence(ctx, [MANIFEST_FILE, SUMMARY_FILE, REPORT_FILE, SNAPSHOT_FILE])
+        _write_json(ctx.run_dir / EVIDENCE_FILE, evidence)
+        ctx.emit(
+            "artifact",
+            {
+                "files": [SUMMARY_FILE, REPORT_FILE, EVIDENCE_FILE],
+                "evidence_sha256": sha256_of(ctx.run_dir / EVIDENCE_FILE),
+            },
+        )
     return RunResult(run_id=run_id, run_dir=ctx.run_dir, status=status, summary=ctx.summary)

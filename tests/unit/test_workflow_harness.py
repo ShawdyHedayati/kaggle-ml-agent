@@ -39,18 +39,25 @@ def _run(tmp_path, dataset, run_id="r1", **config):
 def test_cars_fixture_completes_and_writes_artifacts(cars_csv, tmp_path):
     result = _run(tmp_path, cars_csv, target="price")
 
-    assert result.status == "completed"
+    assert result.status == "completed", result.summary.get("reviews")
     assert result.exit_code == 0
     assert result.summary["stages"] == STAGES
-    for name in ("manifest.json", "summary.json", "report.md", "scratchpad.json"):
+    for name in ("manifest.json", "summary.json", "report.md", "scratchpad.json", "evidence.json"):
         assert (result.run_dir / name).exists()
     models = {row["model"] for row in result.summary["results"]}
-    assert models == {"DummyRegressor", "Ridge", "RandomForest"}
+    assert models == {"DummyRegressor", result.summary["selection"]["estimator"]}
+    assert result.summary["selection"]["method"] == "development_cv"
     report = (result.run_dir / "report.md").read_text(encoding="utf-8")
     assert "Test-set results" in report
     final = result.summary["final_answer"]
-    assert final["best_model"] == "Ridge"
+    assert final["best_model"] == result.summary["selection"]["estimator"]
     assert final["text"] in report
+    execution = result.summary["execution"]
+    assert execution["charged_combinations"] == execution["planned_combinations"]
+    assert execution["charged_cv_fits"] == execution["charged_combinations"] * execution["cv_folds"]
+    assert execution["charged_refits"] == execution["searches_started"]
+    assert execution["completed_combinations"] == execution["charged_combinations"]
+    assert execution["completed_refits"] == execution["searches_succeeded"]
 
 
 def test_manifest_hashes_the_input(cars_csv, tmp_path):
@@ -59,6 +66,208 @@ def test_manifest_hashes_the_input(cars_csv, tmp_path):
     manifest = json.loads((result.run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["sha256"] == hashlib.sha256(cars_csv.read_bytes()).hexdigest()
     assert (manifest["n_rows"], manifest["n_columns"]) == (60, 6)
+
+
+def test_json_artifact_write_preserves_previous_file_on_replace_failure(tmp_path, monkeypatch):
+    path = tmp_path / "artifact.json"
+    path.write_text('{"previous": true}\n', encoding="utf-8")
+
+    def fail_replace(source, destination):
+        raise OSError("private filesystem detail")
+
+    monkeypatch.setattr(harness.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="private filesystem detail"):
+        harness._write_json(path, {"current": True})
+
+    assert path.read_text(encoding="utf-8") == '{"previous": true}\n'
+    assert list(tmp_path.glob(".artifact.json.*.tmp")) == []
+
+
+def test_evidence_binds_final_artifacts_and_records_metrics(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv, target="price")
+
+    evidence_path = result.run_dir / "evidence.json"
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["status"] == "completed"
+    assert evidence["input_sha256"] == result.summary["input"]["sha256"]
+    assert evidence["reproducibility"]["seed"] == result.summary["seed"]
+    assert evidence["development_metrics"]
+    assert evidence["final_test_metrics"]
+    assert evidence["planner"]["resolved_model_version"] == "unavailable"
+    for filename, digest in evidence["artifacts"].items():
+        assert digest == hashlib.sha256((result.run_dir / filename).read_bytes()).hexdigest()
+    with JsonlRunStore(tmp_path / "runs") as store:
+        artifact_events = [
+            stored.event.payload
+            for stored in store.read(result.run_id)
+            if stored.event.kind == "artifact"
+        ]
+    assert (
+        artifact_events[-1]["evidence_sha256"]
+        == hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    )
+    (result.run_dir / "report.md").write_text("changed", encoding="utf-8")
+    assert evidence["artifacts"]["report.md"] != harness.sha256_of(result.run_dir / "report.md")
+
+
+def test_rejected_run_keeps_evidence_and_artifact_digests(tmp_path):
+    rng = np.random.default_rng(9)
+    path = _csv(tmp_path, pd.DataFrame({"x": rng.normal(size=80), "noise": rng.normal(size=80)}))
+    result = _run(tmp_path, path, target="noise")
+
+    assert result.status == "rejected"
+    evidence = json.loads((result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "rejected"
+    assert {"manifest.json", "summary.json", "report.md", "scratchpad.json"} <= set(
+        evidence["artifacts"]
+    )
+
+
+def test_old_summary_renders_without_an_evidence_section():
+    report = harness.render_report({"run_id": "old-run", "status": "completed"})
+
+    assert "# Run old-run" in report
+    assert "Reproducibility evidence" not in report
+
+
+def test_csv_at_configured_file_row_and_column_limits_is_accepted(cars_csv, tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "MAX_DATASET_BYTES", cars_csv.stat().st_size)
+    monkeypatch.setattr(harness, "MAX_DATASET_ROWS", 60)
+    monkeypatch.setattr(harness, "MAX_DATASET_COLUMNS", 6)
+    result = _run(tmp_path, cars_csv, target="price")
+    assert result.status == "completed", result.summary.get("message")
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "limit", "message"),
+    [
+        ("MAX_DATASET_BYTES", 1, "bytes; the limit is"),
+        ("MAX_DATASET_ROWS", 59, "more than 59 rows"),
+        ("MAX_DATASET_COLUMNS", 5, "has 6 columns"),
+    ],
+)
+def test_local_csv_over_configured_input_limits_is_rejected_before_profile(
+    cars_csv, tmp_path, monkeypatch, limit_name, limit, message
+):
+    monkeypatch.setattr(harness, limit_name, limit)
+    result = _run(tmp_path, cars_csv, target="price")
+    assert result.status == "failed"
+    assert result.summary["failure_class"] == "input"
+    assert message in result.summary["message"]
+    assert "profile" not in result.summary
+
+
+def test_kaggle_csv_over_size_limit_is_rejected_before_profile(cars_csv, tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "MAX_DATASET_BYTES", 1)
+
+    def download(ref, folder):
+        assert ref == "owner/cars"
+        (folder / "cars.csv").write_bytes(cars_csv.read_bytes())
+
+    result = harness.run(
+        RunConfig(dataset="owner/cars", target="price"),
+        tmp_path / "runs",
+        "large-kaggle",
+        downloader=download,
+    )
+    assert result.status == "failed"
+    assert result.summary["failure_class"] == "input"
+    assert "bytes; the limit is" in result.summary["message"]
+    assert "profile" not in result.summary
+
+
+def test_kaggle_csv_at_size_limit_is_accepted(cars_csv, tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "MAX_DATASET_BYTES", cars_csv.stat().st_size)
+
+    def download(ref, folder):
+        (folder / "cars.csv").write_bytes(cars_csv.read_bytes())
+
+    result = harness.run(
+        RunConfig(dataset="owner/cars", target="price"),
+        tmp_path / "runs",
+        "limit-kaggle",
+        downloader=download,
+    )
+    assert result.status == "completed", result.summary.get("message")
+
+
+def test_plan_feature_exclusions_reach_the_split_and_report(tmp_path, monkeypatch):
+    rng = np.random.default_rng(12)
+    x = rng.normal(size=80)
+    df = pd.DataFrame({"x": x, "omit_me": rng.normal(size=80), "y": 4 * x})
+    path = _csv(tmp_path, df)
+    original = harness.generate_plan
+    original_search = harness.search_and_fit
+    received = []
+
+    def exclude_feature(profile, config):
+        plan = original(profile, config)
+        plan.framing.excluded_columns = ["omit_me"]
+        plan.cv.scoring = ["neg_root_mean_squared_error", "neg_mean_absolute_error", "r2"]
+        return plan
+
+    def capture_search(split, preprocessor, estimator, param_grid=None, **kwargs):
+        received.append((estimator, param_grid, kwargs.get("cv_strategy"), kwargs.get("scoring")))
+        return original_search(split, preprocessor, estimator, param_grid, **kwargs)
+
+    monkeypatch.setattr(harness, "generate_plan", exclude_feature)
+    monkeypatch.setattr(harness, "search_and_fit", capture_search)
+    result = _run(tmp_path, path, target="y")
+    assert result.status == "completed", result.summary.get("message")
+    assert result.summary["split"]["feature_columns"] == ["x"]
+    assert result.summary["execution"]["excluded_columns"] == ["omit_me"]
+    assert (
+        "Ridge",
+        {"alpha": [0.1, 1.0, 10.0]},
+        "KFold",
+        ["neg_root_mean_squared_error", "neg_mean_absolute_error", "r2"],
+    ) in received
+    assert result.summary["selection"]["metric"] == "rmse"
+    with JsonlRunStore(tmp_path / "runs") as store:
+        fit_payloads = [
+            stored.event.payload
+            for stored in store.read("r1")
+            if stored.event.kind == "tool_call"
+            and stored.event.payload.get("tool") == "search_and_fit"
+        ]
+    candidate_scores = {
+        payload["estimator"]: payload["cv_scores"]["rmse"]["mean"]
+        for payload in fit_payloads
+        if payload["estimator"] != "DummyRegressor"
+    }
+    assert result.summary["selection"]["estimator"] == min(
+        candidate_scores, key=candidate_scores.get
+    )
+    assert "omit_me" in (result.run_dir / "report.md").read_text(encoding="utf-8")
+
+
+def test_plan_over_total_budget_never_starts_a_search(tmp_path, monkeypatch):
+    rng = np.random.default_rng(13)
+    x = rng.normal(size=100)
+    path = _csv(tmp_path, pd.DataFrame({"x": x, "y": x * 2}))
+    original = harness.generate_plan
+
+    def oversized(profile, config):
+        plan = original(profile, config)
+        plan.candidates[0].param_grid = {"alpha": [0.1 * i for i in range(1, 11)]}
+        return plan
+
+    def no_search(*args, **kwargs):
+        raise AssertionError("invalid plans must be rejected before fitting")
+
+    monkeypatch.setattr(harness, "generate_plan", oversized)
+    monkeypatch.setattr(harness, "search_and_fit", no_search)
+    result = _run(tmp_path, path, target="y")
+    assert result.status == "rejected"
+    evidence = json.loads((result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "rejected"
+    assert evidence["development_metrics"] == {}
+    assert evidence["final_test_metrics"] == {}
+    assert evidence["input_sha256"] == result.summary["input"]["sha256"]
+    assert any(
+        review["gate"] == "plan" and review["decision"] == "revise"
+        for review in result.summary["reviews"]
+    )
 
 
 def test_events_and_snapshot_go_through_the_run_store(cars_csv, tmp_path):
@@ -153,12 +362,47 @@ def test_noise_target_is_rejected_by_the_outcome_gate(tmp_path):
     assert result.summary["reviews"][-1]["gate"] == "outcome"
 
 
+def test_no_candidate_qualifies_before_final_evaluation(tmp_path, monkeypatch):
+    rng = np.random.default_rng(5)
+    df = pd.DataFrame({"x": rng.normal(size=90), "y": rng.normal(size=90)})
+    path = _csv(tmp_path, df)
+    original_search = harness.search_and_fit
+
+    def fail_candidates(split, preprocessor, estimator, *args, **kwargs):
+        if estimator != "DummyRegressor":
+            raise ValueError("candidate fit deliberately unavailable")
+        return original_search(split, preprocessor, estimator, *args, **kwargs)
+
+    monkeypatch.setattr(harness, "search_and_fit", fail_candidates)
+    result = harness.run(
+        RunConfig(dataset=str(path), target="y", task=TaskType.REGRESSION),
+        tmp_path / "runs",
+        "no-candidate",
+        runner="graph",
+    )
+
+    assert result.status == "rejected"
+    assert result.summary["selection"]["estimator"] is None
+    assert [row["model"] for row in result.summary["results"]] == ["DummyRegressor"]
+    assert result.summary["stages"].count("plan") == 1
+    assert result.summary["stages"].count("evaluate") == 1
+    usage = result.summary["execution"]
+    assert usage["searches_started"] > usage["searches_succeeded"]
+    assert usage["charged_combinations"] > usage["completed_combinations"]
+    assert usage["charged_refits"] == usage["searches_started"]
+
+
 def test_bad_input_is_an_input_failure(tmp_path):
     result = _run(tmp_path, tmp_path / "missing.csv", target="y")
 
     assert result.status == "failed"
     assert result.summary["failure_class"] == "input"
     assert (result.run_dir / "report.md").exists()
+    evidence = json.loads((result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "failed"
+    assert evidence["input_sha256"] is None
+    assert "manifest.json" not in evidence["artifacts"]
+    assert {"summary.json", "report.md", "scratchpad.json"} <= set(evidence["artifacts"])
 
 
 def test_live_provider_is_a_configuration_failure(cars_csv, tmp_path):
@@ -169,14 +413,18 @@ def test_live_provider_is_a_configuration_failure(cars_csv, tmp_path):
 
 def test_unexpected_errors_are_recorded_as_internal(cars_csv, tmp_path, monkeypatch):
     def boom(*args, **kwargs):
-        raise RuntimeError("disk on fire")
+        raise RuntimeError("SENSITIVE-ERROR-9f0e")
 
     monkeypatch.setattr(harness, "profile_dataset", boom)
     result = _run(tmp_path, cars_csv, target="price")
 
     assert result.status == "failed"
     assert result.summary["failure_class"] == "internal"
-    assert "disk on fire" in result.summary["message"]
+    assert "RuntimeError" in result.summary["message"]
+    assert "SENSITIVE-ERROR-9f0e" not in json.dumps(result.summary)
+    assert "SENSITIVE-ERROR-9f0e" not in (result.run_dir / "report.md").read_text(encoding="utf-8")
+    event_bytes = (result.run_dir / "execution_memory.jsonl").read_bytes()
+    assert b"SENSITIVE-ERROR-9f0e" not in event_bytes
 
 
 def test_existing_run_is_not_overwritten(cars_csv, tmp_path):
@@ -187,10 +435,63 @@ def test_existing_run_is_not_overwritten(cars_csv, tmp_path):
 
 
 def test_runs_are_reproducible(cars_csv, tmp_path):
-    first = _run(tmp_path, cars_csv, "a", target="price").summary["results"]
-    second = _run(tmp_path, cars_csv, "b", target="price").summary["results"]
+    first_result = _run(tmp_path, cars_csv, "a", target="price")
+    second_result = _run(tmp_path, cars_csv, "b", target="price")
 
-    assert first == second
+    assert first_result.summary["results"] == second_result.summary["results"]
+    first = json.loads((first_result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    second = json.loads((second_result.run_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert first["run_id"] != second["run_id"]
+    assert first["development_metrics"] == second["development_metrics"]
+    assert first["final_test_metrics"] == second["final_test_metrics"]
+    assert first["reproducibility"]["seed"] == second["reproducibility"]["seed"]
+    assert first["reproducibility"]["split"] == second["reproducibility"]["split"]
+    assert (
+        first["reproducibility"]["effective_plan"]["selection"]
+        == second["reproducibility"]["effective_plan"]["selection"]
+    )
+
+
+@pytest.mark.parametrize("runner", ["linear", "graph"])
+def test_final_rows_cannot_change_the_development_selection(tmp_path, runner, monkeypatch):
+    rng = np.random.default_rng(31)
+    n = 120
+    x = rng.normal(size=n)
+    df = pd.DataFrame({"x": x, "noise": rng.normal(size=n), "y": 5 * x + rng.normal(size=n)})
+    _, test_positions = harness.assign_split_positions(df, "y", TaskType.REGRESSION, seed=42)
+    changed = df.copy()
+    changed.loc[changed.index[test_positions], "x"] += 1_000_000
+    changed.loc[changed.index[test_positions], "y"] += 2_000_000
+    original_path = _csv(tmp_path, df, "original.csv")
+    changed_path = _csv(tmp_path, changed, "changed.csv")
+    planner_inputs = []
+    original_generate = harness.generate_plan
+
+    def capture(profile, config):
+        planner_inputs.append(profile.model_dump())
+        return original_generate(profile, config)
+
+    monkeypatch.setattr(harness, "generate_plan", capture)
+    first = harness.run(
+        RunConfig(dataset=str(original_path), target="y", task=TaskType.REGRESSION),
+        tmp_path / "runs",
+        f"first-{runner}",
+        runner=runner,
+    )
+    second = harness.run(
+        RunConfig(dataset=str(changed_path), target="y", task=TaskType.REGRESSION),
+        tmp_path / "runs",
+        f"second-{runner}",
+        runner=runner,
+    )
+
+    assert planner_inputs[0] == planner_inputs[1]
+    assert first.summary["profile"] == second.summary["profile"]
+    assert first.summary["selection"] == second.summary["selection"]
+    assert first.summary["plan"] == second.summary["plan"]
+    assert first.summary["stages"].count("plan") == second.summary["stages"].count("plan") == 1
+    assert len(first.summary["results"]) == len(second.summary["results"]) == 2
+    assert first.summary["results"] != second.summary["results"]
 
 
 def test_final_answer_leads_with_f1_on_imbalanced_classes(tmp_path):
