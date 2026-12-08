@@ -287,10 +287,21 @@ ref end to end with the fake downloader.
 
 `tests/integration/test_smoke.py` runs the CLI end to end on the fixture (NFR-008).
 
+`tests/integration/test_no_secrets.py` (NFR-006, #24) sets fake Gemini and Kaggle keys,
+then checks that no file in the run folder contains them after an offline run, after a
+planner error whose message carries the key, and after a Gemini HTTP error whose body
+carries it.
+
 `mise run demo-datasets` (`scripts/demo_datasets.py`) runs the car fixture and four
 scikit-learn datasets offline and prints one line each.
 
 ## Known limitations
+- Secrets (NFR-006, owned by Area E): keys are read only from the environment when a
+  provider client is built, never put in `RunConfig`, `WorkflowState`, events or
+  prompts, and unexpected errors are logged by class and stage only (ADR 0008). There
+  is no redacting store wrapper, so a future stage that copies an exception message
+  or raw provider text into an event could leak it. `test_no_secrets.py` guards the
+  current paths.
 - `--runner graph` is not the default yet: it switches once `resume_workflow` exists.
   The parity test in `test_workflow_harness.py` checks both runners agree on
   `cars_small.csv`.
@@ -309,6 +320,7 @@ scikit-learn datasets offline and prints one line each.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-12-07: NFR-006 no-secrets test and ownership note (#24)
 - 2026-11-26: assign rows before feature profiling; development CV locks the final
   winner, and final evaluation cannot trigger another plan (ADR 0006)
 - 2026-11-27: apply validated feature exclusions and record effective split and

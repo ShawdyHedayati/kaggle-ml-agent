@@ -24,6 +24,7 @@ Closes #
 ## Checklist
 - [ ] `mise run check` passes locally
 - [ ] No secrets, datasets, or run artifacts committed
+- [ ] No raw LLM transcripts, exception text from providers, or dataset rows in event payloads (NFR-006)
 - [ ] Branch is up to date with `main`
 
 ## AI assistance
