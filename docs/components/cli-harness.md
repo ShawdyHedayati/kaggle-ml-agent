@@ -2,7 +2,8 @@
 
 - Owner: Area E (Shawdy)
 - Status: Partially implemented. The CLI runs the whole offline pipeline through a linear
-  runner in the harness. Kaggle download, resume, and the graph runner are not implemented.
+  runner in the harness, from a local CSV or a Kaggle dataset. Resume and the graph runner
+  are not implemented.
 - Requirements: proposal section 4 (mandatory flags), FR-002, FR-018, FR-019, FR-021, FR-022, FR-023,
   NFR-008, NFR-014
 
@@ -12,11 +13,31 @@ flags plus user overrides, works out where the run lives in the run store, and h
 to the harness. The harness opens the run in the run store, records the input file,
 runs the pipeline, and writes the artifact bundle.
 
-For now the harness runs the pipeline with a **linear runner**: the same stages as the
-graph (`NODE_ORDER`), called in order. It is a stopgap so the deterministic pipeline
-runs end to end while the graph's nodes are still stubs. Each stage is its own function
-in `workflow_harness.py`, so a graph node can call the same code, and switching the
-harness to `run_workflow` doesn't change the CLI, the events, or the artifacts.
+Each stage in the graph's `NODE_ORDER` is a public function in `workflow_harness.py`
+with the same name (`ingest`, `profile`, ..., `persist`). Each takes a `RunContext`,
+reads what earlier stages left there, and writes its results back; the gate stages
+return a `Decision`. The harness runs them two ways (`--runner`):
+
+- **`linear`** (default): `STAGES` in order. Any gate that doesn't accept ends the run.
+- **`graph`**: the pydantic-graph workflow, with the `RunContext` in `GraphDeps.run`.
+  Each node calls its stage and routes on the `Decision` (#46); a revise replans,
+  bounded by `--max-iterations` during plan review. A final outcome revise is terminal.
+  When the graph pauses for `ask_user`, the question
+  comes from the snapshot's pending node (`pending_question`), and the final snapshot
+  keeps that pending node.
+
+The CLI, the events and the artifacts are the same either way.
+
+### Evaluation boundary
+
+When `--target` is provided, the harness assigns row positions before profiling
+features. Assignment uses target labels only for task-appropriate stratification,
+the configured seed, and a fixed 80/20 split. Rows with missing targets are excluded;
+positional membership remains unambiguous when DataFrame index labels repeat.
+Feature profiling, numeric-text coercion rules, planner input, and target-transform
+selection use development rows. Candidate selection uses development CV scores.
+After that selection, the final evaluation is terminal evidence: an outcome other
+than accept rejects the run and never invokes the planner again.
 
 It does not:
 - read or write `scratchpad.json` itself: the run store owns the file and its format
@@ -32,10 +53,16 @@ It does not:
 | `parse_state_file` | `(value: str) -> Path` | argparse `type` for `--state-file`. Rejects paths not shaped `<root>/<run_id>/scratchpad.json`. |
 | `run_location` | `(state_file: Path \| None) -> RunLocation` | Maps the flag to store root + run id. |
 | `RunLocation` | `NamedTuple(root: Path, run_id: str \| None)` | `run_id=None` means a new run. `.snapshot_path` gives the file path, or `None`. |
-| `workflow_harness.run` | `(config: RunConfig, root: Path, run_id: str \| None = None) -> RunResult` | One run, end to end. Raises `StageError` only if the run can't be created. |
+| `workflow_harness.run` | `(config, root, run_id=None, downloader=kaggle_download, runner="linear") -> RunResult` | One run, end to end. Raises `StageError` only if the run can't be created. |
+| `RunContext` | dataclass: `store`, `state`, `run_dir`, `cache`, `downloader`, `summary`, plus each stage's results (`df`, `profile`, `framing`, `plan`, `split`, `fitted`, `reports`, ...) | One run's working data. `enter(stage)`, `emit(kind, payload)`, `review(review)`. Holds things a JSON snapshot can't (DataFrames, fitted models). |
+| Stage functions | `ingest`, `profile`, `frame_task`, `plan`, `prepare_and_search`, `evaluate`: `(ctx: RunContext) -> None`. `review_plan`, `review_result`, `persist`: `(ctx) -> Decision` | Names match `NODE_ORDER`. A stage never calls `enter`; the runner (or graph node) does. A stage run before its inputs exist raises `RuntimeError`. |
+| `STAGES` | `tuple[tuple[str, Stage], ...]` | `NODE_ORDER` paired with each stage function. |
 | `RunResult` | dataclass: `run_id`, `run_dir`, `status`, `summary`, `.exit_code` | `status` is `completed`, `rejected`, `needs_input` or `failed`. |
 | `build_manifest` | `(path: Path, source: str) -> dict` | FR-002: file name, size, SHA-256. |
 | `render_report` | `(summary: dict) -> str` | `report.md` text. |
+| `datasets.resolve` | `(dataset: str, cache: Path, downloader=kaggle_download) -> ResolvedDataset` | `--dataset` to a local CSV, downloading from Kaggle if needed. |
+| `datasets.parse_kaggle_ref` | `(dataset: str) -> KaggleRef \| None` | `owner/dataset`, `owner/dataset/file.csv`, or a kaggle.com dataset URL. |
+| `datasets.kaggle_download` | `(ref: str, folder: Path) -> None` | Official Kaggle API, unzipped. |
 
 ## Inputs and outputs
 - Builds `RunConfig` (from `agents/models.py`) from the flags and passes it to the harness.
@@ -70,28 +97,74 @@ under the same id rather than be recreated.
 The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 `JsonlRunStore`. The CLI never writes a bare `WorkflowState` anywhere.
 
-### Linear runner
-1. `ingest`: resolve `--dataset` to a local CSV, write `manifest.json` (SHA-256), load it.
-2. `profile`: `profile_dataset`. Numbers stored as text (`$161,000`) are converted with
-   `coerce_numeric_columns`, then profiled again.
+### Stages
+1. `ingest`: resolve `--dataset` to a local CSV (see below), load it trying UTF-8, then
+   Windows-1252, then Latin-1, and write `manifest.json` (SHA-256, encoding, and the
+   Kaggle ref when there is one). A non-UTF-8 file also gets a `warning` event.
+2. `profile`: `profile_dataset`. Numbers stored as text (`$161,000`, `963 hp`,
+   `70-85 hp`) are converted with `coerce_numeric_columns`, then profiled again. The
+   report lists each converted column with its unit, ranges, and anything that didn't
+   parse, plus profiling's recommendations (for example a log target).
 3. `frame_task`: `infer_task`. No `--target`, or an ambiguous target with no `--task`,
    stops the run with `needs_input` and says which flag to pass. A headless run can't
    ask, so the flag is the answer (FR-6.2).
-4. `plan`: Area A's `generate_plan` (offline with `--provider none`).
-5. `review_plan`: plan gate, then pre-execution gate. The offline planner returns the
-   same plan every time, so anything but accept ends the run `rejected` with the gate's
-   evidence instead of looping.
-6. `prepare_and_search`: `build_preprocessor` with the plan's options, `split_data` with
-   the plan's seed and test size, then `search_and_fit` for the baseline and each
-   candidate with the plan's folds, scoring and grid. A candidate Area C can't fit yet
+4. `plan`: Area A's deterministic planner (`--provider none`) or live Gemini planner
+   (`--provider gemini`). A successful Gemini call records `planner_model` in
+   `summary.json`.
+5. `review_plan`: plan gate, then pre-execution gate. In the linear runner, a non-accept
+   decision ends the run as `rejected`. The graph runner can send a revision back to
+   the planner with the accumulated gate feedback.
+6. `prepare_and_search`: `build_preprocessor` with the plan's options and exclusions,
+   `split_data` with the validated seed and test size, then `search_and_fit` for the
+   baseline and each candidate with the plan's folds, deterministic scoring and grid.
+   Unsupported split/search methods, invalid or costly parameter options, and a run-wide
+   grid over 10 combinations are rejected at the plan gate before fitting. A candidate
+   Area C can't fit yet
    (for example LightGBM) is skipped with a warning and passed to the outcome gate as an
-   error.
-7. `evaluate`: `evaluate` on the test set for every fitted model.
-8. `review_result`: outcome gate. Accept goes on, anything else ends `rejected`.
+   error. The accepted feature exclusions appear in `split.feature_columns` and are
+   applied to the fitted preprocessor. The report records the split, folds, search
+   method, charged combinations, CV fits, refits, and started/succeeded searches. Failed
+   search attempts are charged their full planned grid workload. A regression target
+   with skew above `SKEW_WARNING` (1.0) and no value at or
+   below -1 is fit on `log1p(target)` (`target_transform="log1p"`); metrics stay on the
+   original scale. The choice is a `decision` event and `summary.json`'s
+   `target_transform`.
+7. `evaluate`: `evaluate` on the held-out test set after the selection is fixed.
+8. `review_result`: outcome gate. Accept goes on, anything else ends `rejected`
+   without another planner call.
 9. `persist`: Area A's `offline_summary` writes the plain-language result, and the
    final answer gate checks every claim in it against the numbers. Accept gives
    `completed` and the summary goes at the top of `report.md`; anything else ends
    `rejected`.
+
+### `--dataset`
+| Value | What happens |
+| -- | -- |
+| An existing `.csv` path | Used as is. Checked first, so a local file never goes to Kaggle. |
+| `owner/dataset` | Downloaded, checked, then unzipped to `<root>/datasets/owner/dataset/`. One CSV inside: used. Several: `needs_input`, listing them. |
+| `owner/dataset/file.csv`, `owner/dataset/sub/file.csv` | Same download, then that CSV, by its path inside the dataset or by file name. The same name in two folders asks for the path (`needs_input`). |
+| `https://www.kaggle.com/datasets/owner/dataset` | Same as `owner/dataset`. |
+| A `.csv` path that doesn't exist | `input` failure; not sent to Kaggle. |
+| `.` or `..` as owner or dataset | Not a Kaggle ref; `input` failure. |
+
+A finished download gets a `.complete` marker and is reused, not downloaded again. A
+folder without the marker (an interrupted download) is deleted and downloaded again.
+
+The input envelope is 50 MB (50,000,000 bytes) per CSV, 50,000 data rows, and 500 columns. Local and
+cached CSV byte sizes are checked before hashing or loading; a streaming CSV preflight
+checks row and column counts before pandas materializes the frame. Kaggle archives are
+downloaded as zip files, and the compressed and total expanded sizes are checked before
+extraction. The Kaggle API has no download-byte limit, so the compressed transfer itself
+cannot be stopped at the limit; an oversized archive is rejected before extraction.
+`summary.json` and `report.md` include the accepted split and budget accounting.
+
+Credentials: the Kaggle API finds them itself, from `kaggle auth login`,
+`~/.kaggle/access_token`, `KAGGLE_API_TOKEN`, the older `~/.kaggle/kaggle.json`, or
+`KAGGLE_USERNAME` / `KAGGLE_KEY`. The CLI loads a local `.env` first (without
+overriding variables that are already set), so those can live there too. The token
+never goes into events, the manifest, or the report. Kaggle is imported only when a ref
+is used. Kaggle 2.x exits the process when there are no credentials; the harness turns
+that into a `configuration` failure with a report, not a crash.
 
 ### Artifacts (FR-021)
 ```
@@ -101,8 +174,47 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
     manifest.json            input file, size, SHA-256 (FR-002)
     summary.json             input, profile, task, plan, results, gate reviews, status
     report.md                the same, for people
+    evidence.json            versions, effective plan, metrics, and artifact digests
 ```
-`summary.json` and `report.md` are written for every outcome, including failures.
+`summary.json`, `report.md`, and `evidence.json` are written for every outcome,
+including failures. `evidence.json` records the installed project version, Python
+version, `uv.lock` digest when available, input digest, seed and effective split,
+effective plan and execution, development CV metrics, final test metrics, requested
+planner model, and hashes for `manifest.json`, `summary.json`, `report.md`, and
+`scratchpad.json` that exist. The provider's resolved model version is recorded when
+the provider exposes it; otherwise it is explicitly `unavailable`.
+
+The evidence file does not hash itself or `execution_memory.jsonl`: the event log is
+append-only and records the evidence file's digest in its final artifact event.
+Verify a bound file by recomputing SHA-256 and comparing it with `evidence.json`'s
+`artifacts` entry. A redacted excerpt is:
+
+```json
+{
+  "schema_version": 1,
+  "code_version": "0.1.0",
+  "dependency_lock_sha256": "<sha256>",
+  "input_sha256": "<sha256>",
+  "planner": {
+    "provider": "none",
+    "requested_model": null,
+    "resolved_model_version": "unavailable"
+  },
+  "artifacts": {
+    "manifest.json": "<sha256>",
+    "summary.json": "<sha256>",
+    "report.md": "<sha256>",
+    "scratchpad.json": "<sha256>"
+  }
+}
+```
+
+The manifest, summary, evidence file, and report are written through same-directory
+temporary files and atomically replaced. The snapshot uses the run store's atomic
+writer, and the event log remains append-only. Unexpected internal errors record the
+exception class and stage without copying exception text into summaries, reports, or
+events; this prevents provider or library errors from echoing credentials or private
+values into run output.
 
 ### Exit codes and failure classes (FR-023)
 | Status | Exit code | When |
@@ -114,10 +226,10 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 
 | `failure_class` | Meaning |
 | -- | -- |
-| `input` | The data or `--dataset` (missing file, unreadable CSV, unusable target) |
-| `configuration` | The flags (live provider not wired, run already exists) |
-| `model` | The baseline couldn't be fitted |
-| `internal` | Anything unexpected; a bug for us |
+| `input` | The data or `--dataset` (missing file, unreadable CSV, unknown Kaggle dataset, unusable target) |
+| `configuration` | The setup or flags (missing credentials, unavailable Gemini model, unsupported provider, run already exists) |
+| `model` | Gemini could not return a valid plan, or the baseline couldn't be fitted |
+| `internal` | Anything unexpected; the report and event record the stage and exception class without exception text |
 
 ## Failure modes
 | What goes wrong | How it is detected | What the caller sees |
@@ -131,13 +243,20 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 ## Configuration
 | Flag | Default | Notes |
 | -- | -- | -- |
-| `--dataset` | required | Local CSV for now; Kaggle refs and URLs are not supported yet |
+| `--dataset` | required | Local CSV, Kaggle ref, or Kaggle dataset URL (see above) |
 | `--state-file` | omitted (new run under `artifacts/`) | `<root>/<run_id>/scratchpad.json` |
-| `--provider` | `none` | `none`, `ollama`, `gemini`, `anthropic`, `litellm`. Only `none` runs from the CLI so far. |
+| `--provider` | `none` | `none` runs offline; `gemini` uses the hosted Gemini API. |
 | `--max-iterations` | `3` | Self-critique loop cap (the linear runner doesn't loop yet) |
 | `--target` | none | FR-022 override |
 | `--task` | none | `regression` or `classification` |
 | `--seed` | `42` | NFR-004 |
+| `--runner` | `linear` | `linear` or `graph` (see Purpose) |
+
+Set `GEMINI_API_KEY` for `--provider gemini`. Leave `GEMINI_MODEL` blank to follow
+Google's `gemini-flash-latest` alias or set a specific model ID to pin the version.
+The CLI loads `.env` from the working directory or a parent, and existing
+environment variables take precedence. The CLI flag selects the provider.
+See the [Gemini quickstart](../../README.md#run-with-gemini) for an example.
 
 ## Tests
 `tests/unit/test_cli.py` proves:
@@ -146,6 +265,8 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 - malformed `--state-file` values are usage errors (exit 2)
 - `main` runs offline on the fixture, returns 3 when `--target` is missing, and refuses
   to reuse an existing run
+- both runners complete with a mocked Gemini response, the graph sends gate feedback
+  on a revision, and a missing Gemini key gives a configuration error
 
 `tests/unit/test_workflow_harness.py` proves:
 - the fixture completes, visits every stage in `NODE_ORDER` order, and writes every
@@ -158,19 +279,29 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 - input, configuration and unexpected errors each give the right `failure_class`
 - two runs on the same input give the same results
 
+`tests/unit/test_datasets.py` proves (with a fake downloader, no network): ref and URL
+parsing, local files win and missing `.csv` paths never reach Kaggle, a download is
+reused from the cache, several CSVs ask the user to pick, picking by name or subfolder,
+and each download error keeps its failure class. `test_workflow_harness.py` runs a Kaggle
+ref end to end with the fake downloader.
+
 `tests/integration/test_smoke.py` runs the CLI end to end on the fixture (NFR-008).
 
 `mise run demo-datasets` (`scripts/demo_datasets.py`) runs the car fixture and four
 scikit-learn datasets offline and prints one line each.
 
 ## Known limitations
-- Linear runner, not the graph. Switching to `run_workflow` waits on the graph's nodes
-  calling the real tools (Area B).
+- `--runner graph` is not the default yet: it switches once `resume_workflow` exists.
+  The parity test in `test_workflow_harness.py` checks both runners agree on
+  `cars_small.csv`.
 - No resume: an existing run is refused rather than resumed.
-- Kaggle refs and URLs in `--dataset` are not supported yet.
-- Live providers aren't wired: `--provider` other than `none` fails as a configuration
-  error.
-- No revise loop: the offline planner can't change its plan, so a revise ends the run.
+- Kaggle competitions (`kaggle.com/competitions/...`) aren't supported, only datasets.
+- The cache doesn't notice a newer version of a Kaggle dataset; delete
+  `<root>/datasets/owner/dataset/` to download again.
+- The Kaggle API transfer itself has no byte cap; the completed archive is rejected
+  before extraction if it exceeds the cache or expanded-size limit.
+- The real Kaggle download is not tested in CI, because CI has no token or network.
+- The CLI returns a configuration error for `ollama`, `anthropic`, and `litellm`.
 - `RunConfig.state_file` in `agents/models.py` still defaults to the old
   `artifacts/scratchpad.json` and is not used by the CLI. Raised with Area B.
 - Resuming still requires `--dataset`. Checking that it matches the original run's
@@ -178,8 +309,30 @@ scikit-learn datasets offline and prints one line each.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-11-26: assign rows before feature profiling; development CV locks the final
+  winner, and final evaluation cannot trigger another plan (ADR 0006)
+- 2026-11-27: apply validated feature exclusions and record effective split and
+  run-wide search charges; enforce CSV and Kaggle archive limits (ADR 0007)
 - 2026-09-29: scaffold created
 - 2026-10-28: `--state-file` now names a run in the store (`<root>/<run_id>/scratchpad.json`) instead of a bare `WorkflowState` file; default changed to "new run"; component doc filled in
 - 2026-11-17: harness with a linear runner, input manifest, `summary.json` / `report.md`,
   exit codes and failure classes; `mise run demo` starts a new run each time;
   `mise run demo-datasets`; `persist` runs the final answer gate on Area A's offline summary
+- 2026-11-18: skewed regression targets are fit on `log1p` (uses Area C's
+  `target_transform`, PR #59)
+- 2026-11-17: `--dataset` takes Kaggle refs and URLs, downloaded once and cached; CSVs
+  that aren't UTF-8 (Windows-1252, Latin-1) are read and the encoding is recorded; the
+  report lists numbers read from text
+- 2026-11-17: stages are public functions on a `RunContext`; `--runner linear|graph`;
+  `GraphDeps.run` carries the context to the graph (#46 prep)
+- 2026-11-21: the graph's nodes call the stages (#46); a graph pause reports the real
+  question and the final snapshot keeps the pending `ask_user` node
+- 2026-11-18: review on #45: missing Kaggle credentials are a `configuration` failure
+  instead of exiting; `.env` is loaded; downloads are complete-or-redone; CSVs can be
+  picked by path; `.`/`..` refs rejected
+- 2026-11-23: review on #45: Kaggle URLs with `.` or `..` segments aren't refs, and
+  `resolve` never deletes a folder outside the dataset cache
+- 2026-11-23: `report.md` says when the target was fit on `log1p`
+- 2026-11-30: add `evidence.json` with run provenance and finalized artifact digests (ADR 0008)
+- 2026-11-30: atomically replace text artifacts and redact unexpected exception text
+  from run output

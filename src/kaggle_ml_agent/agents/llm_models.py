@@ -50,8 +50,8 @@ class CandidateModel(BaseModel):
     """FR-006 wants the trade-offs per candidate, not just a name."""
 
     estimator: Estimator
-    # None has to be allowed here. max_depth=None means unlimited depth in
-    # sklearn and it's a value we actually want in the grid.
+    # None is part of sklearn's parameter value surface. The plan gate and executor
+    # apply stricter estimator-specific bounds before any search starts.
     param_grid: dict[str, list[str | int | float | bool | None]] = Field(default_factory=dict)
     interpretability: str
     expected_training_cost: str

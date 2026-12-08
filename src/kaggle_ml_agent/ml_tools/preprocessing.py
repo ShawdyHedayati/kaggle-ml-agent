@@ -10,6 +10,10 @@ Pipeline on training rows (see `modeling.search_and_fit`), never on the full dat
 
 from __future__ import annotations
 
+import warnings
+from typing import Any
+
+import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
@@ -19,6 +23,7 @@ from sklearn.preprocessing import (
     FunctionTransformer,
     OneHotEncoder,
     OrdinalEncoder,
+    QuantileTransformer,
     StandardScaler,
 )
 
@@ -33,11 +38,54 @@ DEFAULT_TEST_SIZE = 0.2
 MISSING_CATEGORY = "__missing__"
 
 
+# sklearn ships no type hints, so mypy sees the base class as Any.
+class QuantileScaler(QuantileTransformer):  # type: ignore[misc]
+    """`QuantileTransformer` that maps to a normal distribution, minus one warning.
+
+    sklearn already lowers `n_quantiles` to the number of training rows when there
+    are fewer than 1000, but it warns every time, which is every CV fold on most
+    Kaggle-sized data. This only silences that warning. A module-level class, so
+    fitted pipelines can still be pickled.
+    """
+
+    def fit(self: QuantileScaler, X: Any, y: Any = None) -> QuantileScaler:
+        """Fit on training rows, like `QuantileTransformer.fit`.
+
+        Args:
+            X: Numeric training features.
+            y: Ignored.
+
+        Returns:
+            The fitted transformer.
+        """
+        # catch_warnings restores the global warning filters on exit, so this only
+        # affects this one fit call, and only this one message.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="n_quantiles .* is greater than")
+            super().fit(X, y)
+        return self
+
+
 def _numeric_steps(config: PreprocessingConfig) -> Pipeline:
+    # Impute before scaling: neither scaler accepts NaN. The imputer's median/mean
+    # is learned from the training rows of each CV fold only (NFR-002).
     impute = SimpleImputer(strategy=config.numeric_imputation, fill_value=0)
     steps: list[tuple[str, object]] = [("impute", impute)]
     if config.apply_scaling:
-        steps.append(("scale", StandardScaler()))
+        scaler: StandardScaler | QuantileScaler
+        if config.scaling_method == "quantile":
+            # Each value is replaced by its rank among the training rows, then mapped
+            # onto a standard normal curve. A 1e6 outlier just becomes "the largest
+            # value" (about +5), so it can't stretch the scale for everyone else the
+            # way it does with StandardScaler's mean and std.
+            # subsample only kicks in above 10k rows; seeded so that stays reproducible.
+            scaler = QuantileScaler(output_distribution="normal", random_state=DEFAULT_SEED)
+        else:
+            # (x - mean) / std, both learned from the training rows.
+            scaler = StandardScaler()
+        # Named "scale" either way. Code that inspects the fitted pipeline looks for
+        # this step name (the scaled/unscaled note in feature_importances, PR #58).
+        steps.append(("scale", scaler))
     return Pipeline(steps)
 
 
@@ -78,7 +126,10 @@ def build_preprocessor(
 ) -> ColumnTransformer:
     """Build the FR-010 preprocessing for the given feature roles.
 
-    Numeric columns are imputed and, when `config.apply_scaling` is set, standardized.
+    Numeric columns are imputed and, when `config.apply_scaling` is set, scaled with
+    `StandardScaler` or (with `scaling_method="quantile"`) mapped to a normal
+    distribution by quantiles. `config.target_transform` isn't used here; it goes to
+    `search_and_fit`.
     Categorical columns are cast to object (so bool columns work), imputed and
     encoded. Columns not listed are dropped.
 
@@ -118,6 +169,38 @@ def _can_stratify(y: pd.Series, test_size: float) -> str | None:
     return None
 
 
+def assign_split_positions(
+    df: pd.DataFrame,
+    target_column: str,
+    task: TaskType | None = None,
+    test_size: float = DEFAULT_TEST_SIZE,
+    seed: int = DEFAULT_SEED,
+) -> tuple[list[int], list[int]]:
+    """Assign rows before feature profiling, using only target values for stratification.
+
+    Positional indices remain unambiguous when the input DataFrame has duplicate index
+    labels. Missing targets are omitted from both partitions.
+    """
+    if target_column not in df:
+        raise ValueError(f"Target '{target_column}' is not in the data.")
+    y = df[target_column]
+    positions = np.flatnonzero(y.notna().to_numpy())
+    y = y.iloc[positions]
+    if len(positions) < 4:
+        raise ValueError(f"Only {len(positions)} rows have a target; need at least 4 to split.")
+    inferred_classification = not pd.api.types.is_numeric_dtype(y) or y.nunique() == 2
+    if pd.api.types.is_numeric_dtype(y) and pd.api.types.is_integer_dtype(y) and y.nunique() <= 10:
+        inferred_classification = True
+    classification = (
+        task is TaskType.CLASSIFICATION if task is not None else inferred_classification
+    )
+    stratify = y if classification and _can_stratify(y, test_size) is None else None
+    train, test = train_test_split(
+        positions, test_size=test_size, random_state=seed, stratify=stratify
+    )
+    return train.tolist(), test.tolist()
+
+
 @register_tool("split_data")
 def split_data(
     df: pd.DataFrame,
@@ -125,6 +208,7 @@ def split_data(
     test_size: float = DEFAULT_TEST_SIZE,
     seed: int = DEFAULT_SEED,
     stratify: bool | None = None,
+    assigned_positions: tuple[list[int], list[int]] | None = None,
 ) -> DataSplit:
     """Split features and target into train and test sets with a recorded policy.
 
@@ -137,6 +221,9 @@ def split_data(
         test_size: Fraction of rows held out for the test set.
         seed: `random_state` for the split (NFR-004).
         stratify: Force stratification on or off. None means "classification only".
+        assigned_positions: Optional fixed (train, test) positional membership chosen
+            before profiling. Positions refer to rows in `df` and missing-target rows
+            are excluded.
 
     Returns:
         A `DataSplit` holding the four frames and a `SplitSummary`.
@@ -166,9 +253,18 @@ def split_data(
     stratified = want and problem is None
     note = f"not stratified: {problem}" if problem else None
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=seed, stratify=y if stratified else None
-    )
+    if assigned_positions is None:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=seed, stratify=y if stratified else None
+        )
+    else:
+        train_positions, test_positions = assigned_positions
+        X_train = df.iloc[train_positions].loc[:, features]
+        X_test = df.iloc[test_positions].loc[:, features]
+        y_train = df.iloc[train_positions][framing.target_column]
+        y_test = df.iloc[test_positions][framing.target_column]
+        if X_train.empty:
+            raise ValueError("The fixed development split has no training rows.")
     summary = SplitSummary(
         target_column=framing.target_column,
         task_type=framing.task_type,

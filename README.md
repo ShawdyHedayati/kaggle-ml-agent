@@ -30,9 +30,42 @@ mise run demo                   # offline run on the bundled fixture
 | `mise run test` | Offline unit + integration tests with coverage |
 | `mise run demo` | Offline end-to-end demo |
 | `mise run demo-datasets` | Same pipeline on five datasets, one line each |
+| `mise run compare-planners` | Rule-based vs. Gemini planner on the same data and budget. Add `-- --live` to run Gemini. See [docs/planner-comparison.md](docs/planner-comparison.md). |
 | `mise run check` | Everything CI runs. Run before every PR. |
 
-CLI directly: `uv run agent_cli.py --dataset <path|kaggle-ref> --target price --provider ollama`
+CLI directly: `uv run agent_cli.py --dataset <path|owner/dataset> --target price`
+
+## Run with Gemini
+
+Put your [Gemini API key](https://ai.google.dev/gemini-api/docs/api-key) in the
+repo's gitignored `.env` as `GEMINI_API_KEY`, then run this from the repo root.
+
+```console
+uv run python agent_cli.py --dataset tests/fixtures/cars_small.csv --target price --provider gemini
+```
+
+Gemini runs through Google's hosted API. It receives the dataset profile facts
+used for planning, including column names. Training, evaluation, and the four
+supervisor gates run locally.
+
+The default, `gemini-flash-latest`, follows new Flash releases as Google updates
+the alias. To keep the model fixed across runs, set `GEMINI_MODEL` in `.env` to
+a specific model ID that supports structured output and is available to your
+project. See [Google's Gemini model versions](https://ai.google.dev/gemini-api/docs/models#model-versions).
+
+Add `--runner graph` to enable bounded replanning when the pre-evaluation plan gate
+asks for a revision. A final outcome review is terminal and cannot replan from test
+metrics.
+Use `mise run demo` for an offline run.
+
+## Run evidence
+
+Every run writes a manifest, event log, state snapshot, summary, report, and
+`evidence.json`. The evidence file records the input and dependency lock digests,
+runtime and planner versions, effective settings, development and final metrics,
+and SHA-256 hashes for finalized run artifacts. See the
+[artifact verification guide](docs/components/cli-harness.md#artifacts-fr-021)
+for the digest scope and a sample excerpt.
 
 ## Layout
 
@@ -46,7 +79,7 @@ src/kaggle_ml_agent/
     supervisors.py        4 supervisor gates                 (A: Bellarose)
     llm_models.py         plan / critique schemas            (A: Bellarose)
     prompts/              versioned prompt files             (A: Bellarose)
-    workflow_harness.py   CLI to graph glue, artifacts       (E: Shawdy)
+    workflow_harness.py   pipeline stages, runner, artifacts (E: Shawdy)
   ml_tools/
     eda.py                load, coerce, profile (EDA)        (C: Kyle)
     framing.py            regression vs classification       (C: Kyle)
@@ -60,6 +93,7 @@ src/kaggle_ml_agent/
     jsonl_memory.py       JSONL RunStore implementation      (D: Spencer)
     node_registry.py      node serialization for snapshots   (D: Spencer)
     compaction.py         context compaction                 (D: Spencer)
+scripts/                  commit-message check, multi-dataset demo
 tests/                    unit/, integration/, fixtures/
 docs/                     plan, scope, process, architecture, ADRs, spikes, component docs
 experiments/              scratch space for spikes (never imported by src/)

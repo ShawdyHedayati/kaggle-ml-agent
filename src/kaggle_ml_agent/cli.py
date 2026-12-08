@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+from dotenv import find_dotenv, load_dotenv
+
 from kaggle_ml_agent.agents import workflow_harness
 from kaggle_ml_agent.agents.models import RunConfig, TaskType
 from kaggle_ml_agent.memory.jsonl_memory import SNAPSHOT_FILE
@@ -98,7 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run the supervised ML workflow on a tabular dataset.",
     )
     # Sponsor-mandated flags
-    parser.add_argument("--dataset", required=True, help="Kaggle ref, URL, or local CSV path.")
+    parser.add_argument(
+        "--dataset",
+        required=True,
+        help="Local CSV, Kaggle ref (owner/dataset or owner/dataset/file.csv), or Kaggle URL.",
+    )
     parser.add_argument(
         "--state-file",
         type=parse_state_file,
@@ -112,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=PROVIDERS,
         default="none",
-        help="LLM backend. 'none' runs the deterministic planner (offline).",
+        help="Planner backend. 'none' runs offline. 'gemini' uses GEMINI_API_KEY.",
     )
     parser.add_argument(
         "--max-iterations", type=int, default=3, help="Cap on self-critique loop cycles."
@@ -121,6 +127,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", help="Target column. Asked interactively if ambiguous.")
     parser.add_argument("--task", choices=("regression", "classification"), help="Force task.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (NFR-004).")
+    parser.add_argument(
+        "--runner",
+        choices=("linear", "graph"),
+        default="linear",
+        help="linear runs the stages in order. graph runs the same stages through the "
+        "pydantic-graph workflow, which replans when a gate asks for a revision.",
+    )
     return parser
 
 
@@ -134,6 +147,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         Process exit code (0 on success).
     """
     args = build_parser().parse_args(argv)
+    # Credentials in a .env in the working folder or above it (KAGGLE_USERNAME /
+    # KAGGLE_KEY and friends). Values already in the environment win. Nothing from it
+    # is ever logged.
+    load_dotenv(find_dotenv(usecwd=True), override=False)
     location = run_location(args.state_file)
     config = RunConfig(
         dataset=args.dataset,
@@ -143,9 +160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_iterations=args.max_iterations,
         seed=args.seed,
     )
-    # Linear runner for now; the harness switches to the graph once its nodes are wired.
     try:
-        result = workflow_harness.run(config, location.root, location.run_id)
+        result = workflow_harness.run(config, location.root, location.run_id, runner=args.runner)
     except workflow_harness.StageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return workflow_harness.EXIT_CODES["failed"]

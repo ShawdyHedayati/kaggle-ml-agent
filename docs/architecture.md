@@ -58,16 +58,17 @@ inside `persist` before the summary is shown.
 
 ```
 artifacts/<run_id>/
-  manifest.json            input digests, config, versions, seed
+  manifest.json            input file identity, encoding, size, and SHA-256
   execution_memory.jsonl   append-only events
   scratchpad.json          latest WorkflowState snapshot
-  eda.json
-  plan.json + reviews.json
-  cv_results.json
-  metrics.json
-  model.joblib
-  report.md                final ELI5 summary
+  summary.json             effective plan, execution, evaluations, reviews, outcome
+  report.md                human-readable run result
+  evidence.json            versions, lock/input digests, metrics, artifact hashes
 ```
+
+`evidence.json` hashes finalized artifacts and excludes itself and the append-only
+event log. See [ADR 0008](adr/0008-verifiable-run-evidence.md) and the
+[CLI harness artifact guide](components/cli-harness.md) for the verification procedure.
 
 ## Designed for expansion
 
@@ -79,7 +80,7 @@ We're building within our means, but these seams let the system grow without rew
 | New model family | add to the planner's allowed set + a tool; graph unchanged |
 | New LLM provider | pydantic-ai model string; no code outside `plan_generator.py` / `supervisors.py` |
 | New storage backend | implement the `RunStore` protocol |
-| New interface (web UI, API, MCP) | call `workflow_harness.run(RunConfig)`; the core is headless |
+| New interface (web UI, API, MCP) | call `workflow_harness.run(config, root)`; the core is headless |
 | New data types | new profiling tools + task types; guarded by `TaskType` enum |
 | HPC / batch | CLI is non-interactive with `--target` and `--task` supplied |
 

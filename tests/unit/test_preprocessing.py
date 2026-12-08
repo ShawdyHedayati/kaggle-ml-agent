@@ -1,4 +1,5 @@
 import pickle
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -8,7 +9,11 @@ from kaggle_ml_agent.agents.models import TaskType
 from kaggle_ml_agent.ml_tools.eda import profile_dataset
 from kaggle_ml_agent.ml_tools.framing import infer_task
 from kaggle_ml_agent.ml_tools.modeling import search_and_fit
-from kaggle_ml_agent.ml_tools.preprocessing import build_preprocessor, split_data
+from kaggle_ml_agent.ml_tools.preprocessing import (
+    assign_split_positions,
+    build_preprocessor,
+    split_data,
+)
 from kaggle_ml_agent.ml_tools.schemas import PreprocessingConfig, TaskInference
 
 
@@ -130,6 +135,18 @@ def test_split_is_reproducible_and_seeded():
     assert a.X_test.index.tolist() != c.X_test.index.tolist()
 
 
+def test_assign_split_positions_handles_duplicate_indices_and_missing_targets():
+    df = _frame()
+    df.index = [i // 2 for i in range(len(df))]
+    df.iloc[0, df.columns.get_loc("y")] = np.nan
+
+    train, test = assign_split_positions(df, "y", TaskType.REGRESSION, seed=42)
+
+    assert set(train).isdisjoint(test)
+    assert len(train) + len(test) == int(df["y"].notna().sum())
+    assert max(train + test) < len(df)
+
+
 def test_classification_is_stratified():
     df = pd.DataFrame({"x": range(50), "c": ["a"] * 50, "y": ["yes"] * 10 + ["no"] * 40})
 
@@ -165,3 +182,41 @@ def test_split_rejects_bad_input(kwargs, framing, message):
 def test_split_needs_enough_rows():
     with pytest.raises(ValueError, match="need at least 4"):
         split_data(_frame(3), _framing())
+
+
+def test_quantile_scaling_maps_numeric_columns_to_normal():
+    rng = np.random.default_rng(1)
+    # Heavy right tail plus one huge outlier.
+    df = pd.DataFrame({"x": np.append(rng.lognormal(size=59), 1e6), "c": ["a"] * 60})
+    pre = build_preprocessor(["x"], ["c"], PreprocessingConfig(scaling_method="quantile"))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no n_quantiles warning on small data
+        out = pre.fit_transform(df)
+    x = np.asarray(out)[:, 0]
+
+    assert (
+        type(pre.named_transformers_["numeric"].named_steps["scale"]).__name__ == "QuantileScaler"
+    )
+    assert abs(float(np.median(x))) < 0.1
+    # The outlier lands at the top of the normal range instead of millions.
+    assert float(x.max()) < 6
+
+
+def test_scaling_method_is_ignored_without_scaling():
+    config = PreprocessingConfig(apply_scaling=False, scaling_method="quantile")
+    steps = build_preprocessor(["x"], ["c"], config).transformers[0][1].named_steps
+
+    assert list(steps) == ["impute"]
+
+
+def test_quantile_pipeline_fits_and_pickles():
+    df = _frame(60)
+    df["y"] = [float(i) for i in range(60)]
+    split = split_data(df, _framing())
+    config = PreprocessingConfig(scaling_method="quantile")
+
+    fitted = search_and_fit(split, build_preprocessor(["x"], ["c"], config), "Ridge")
+    restored = pickle.loads(pickle.dumps(fitted.pipeline))  # noqa: S301 - our own bytes
+
+    assert (restored.predict(split.X_test) == fitted.pipeline.predict(split.X_test)).all()

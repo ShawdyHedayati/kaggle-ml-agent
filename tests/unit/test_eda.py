@@ -130,3 +130,89 @@ def test_profile_skewed_target_recommends_log():
 def test_profile_invalid_input(df, target, message):
     with pytest.raises(ValueError, match=message):
         profile_dataset(df, target=target)
+
+
+def test_coerce_reads_units_and_ranges():
+    df = pd.DataFrame(
+        {
+            "hp": ["963 hp", "70-85 hp", "630 HP"],
+            "price": ["$20,000 - $25,000", "$161,000", "$1,100,000"],
+            "speed": ["340 km/h", "250 km/h", "165 km/h"],
+        }
+    )
+
+    out, reports = coerce_numeric_columns(df, ["hp", "price", "speed"])
+
+    assert out["hp"].tolist() == [963.0, 77.5, 630.0]
+    assert out["price"].tolist() == [22500.0, 161000.0, 1100000.0]
+    by_column = {r.column: r for r in reports}
+    assert (by_column["hp"].unit, by_column["hp"].n_ranges) == ("hp", 1)
+    assert by_column["speed"].unit == "km/h"
+    assert by_column["price"].unit is None
+
+
+def test_coerce_keeps_one_unit_per_column():
+    # An EV's battery in kWh is not a 100 cc engine.
+    df = pd.DataFrame({"engine": ["3990 cc", "1,200 cc", "100 kWh"]})
+
+    out, [report] = coerce_numeric_columns(df, ["engine"])
+
+    assert out["engine"].tolist()[:2] == [3990.0, 1200.0]
+    assert out["engine"].isna().sum() == 1
+    assert (report.unit, report.n_failed, report.failed_examples) == ("cc", 1, ["100 kWh"])
+
+
+def test_coerce_applies_development_fitted_unit_to_held_out_rows():
+    df = pd.DataFrame({"power": ["100 hp", "200 hp", "300 km/h"]})
+
+    out, [report] = coerce_numeric_columns(df, ["power"], units={"power": "hp"})
+
+    assert out["power"].iloc[:2].tolist() == [100.0, 200.0]
+    assert pd.isna(out["power"].iloc[2])
+    assert report.n_failed == 1
+
+
+def test_profile_flags_numbers_with_units_but_not_codes():
+    n = 30
+    df = pd.DataFrame(
+        {
+            "hp": [f"{100 + 7 * (i % 11)} hp" for i in range(n)],
+            "engine": ["V8", "V6", "I4"] * 10,
+            "code": [f"{i}{'abcdefghij'[i % 10]}" for i in range(n)],
+        }
+    )
+
+    profile = profile_dataset(df)
+
+    assert profile.numeric_like_text_columns == ["hp"]
+
+
+def test_dates_and_codes_with_dashes_stay_text():
+    """#45 review: 2020-01 is a month, not a range."""
+    n = 30
+    df = pd.DataFrame(
+        {
+            "month": [f"20{20 + i % 5}-0{1 + i % 9}" for i in range(n)],
+            "part": [f"{100 + i}-{400 + i}" for i in range(n)],
+        }
+    )
+
+    profile = profile_dataset(df)
+
+    assert profile.numeric_like_text_columns == []
+
+
+def test_coerce_reads_money_suffixes_and_negatives():
+    df = pd.DataFrame({"price": ["$900k", "$1.2M", "$850k", "-$500", "$1,000"]})
+
+    out, [report] = coerce_numeric_columns(df, ["price"])
+
+    assert out["price"].tolist() == [900_000.0, 1_200_000.0, 850_000.0, -500.0, 1000.0]
+    assert report.n_failed == 0
+
+
+def test_numbers_separated_by_a_space_do_not_parse():
+    out, [report] = coerce_numeric_columns(pd.DataFrame({"x": ["12 34", "56"]}), ["x"])
+
+    assert out["x"].isna().tolist() == [True, False]
+    assert report.failed_examples == ["12 34"]

@@ -21,7 +21,7 @@ from kaggle_ml_agent.agents.plan_generator import (
 from kaggle_ml_agent.agents.supervisors import review_plan
 
 
-def _model_returning(*replies, seen=None):
+def _model_returning(*replies, seen=None, model_name=None):
     """A fake model that returns each reply in turn. A reply can be an exception."""
     queue = list(replies)
 
@@ -33,7 +33,7 @@ def _model_returning(*replies, seen=None):
             raise reply
         return ModelResponse(parts=[TextPart(reply)])
 
-    return FunctionModel(respond)
+    return FunctionModel(respond, model_name=model_name)
 
 
 def _prompt_text(messages):
@@ -59,6 +59,16 @@ def test_live_plan_parses_the_model_reply(churn_profile, config):
     reply = offline_plan(churn_profile, config).model_dump_json()
     plan = _run(live_plan(churn_profile, config, _model_returning(reply), sleep=_no_wait))
     assert plan == offline_plan(churn_profile, config)
+
+
+def test_live_plan_records_provider_reported_model_version(churn_profile, config):
+    reply = offline_plan(churn_profile, config).model_dump_json()
+    metadata = {}
+    model = _model_returning(reply, model_name="gemini-2.5-flash-001")
+
+    _run(live_plan(churn_profile, config, model, run_metadata=metadata, sleep=_no_wait))
+
+    assert metadata["resolved_model_version"] == "gemini-2.5-flash-001"
 
 
 def test_a_live_plan_still_goes_through_the_gate(churn_profile, config):
@@ -120,6 +130,15 @@ def test_prompt_has_profile_facts_and_no_feedback_section_by_default(churn_profi
     assert "Smallest class: 11% of rows" in prompt
     assert f"Random seed: {config.seed}" in prompt
     assert "reviewer" not in prompt
+
+
+def test_prompt_lists_only_models_area_c_can_fit(churn_profile, house_profile, config):
+    """#41. One list for the prompt and the plan gate: Kyle's allow-list."""
+    churn = build_plan_prompt(churn_profile, config)
+    house = build_plan_prompt(house_profile, config)
+    assert "Models you can use: LogisticRegression, RandomForest" in churn
+    assert "Models you can use: Lasso, RandomForest, Ridge" in house
+    assert "LightGBM" not in churn + house
 
 
 def test_prompt_shortens_a_wide_column_list(churn_profile, config):
