@@ -110,8 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_state_file,
         default=None,
         help=(
-            f"Run snapshot, <root>/<run_id>/{SNAPSHOT_FILE}. Resumes that run if it exists, "
-            f"otherwise starts it. Omit to start a new run under {DEFAULT_ROOT}/."
+            f"Where to start a new run: <root>/<run_id>/{SNAPSHOT_FILE}. Resume isn't "
+            f"supported yet, so an existing run is refused. Omit to start a new run under "
+            f"{DEFAULT_ROOT}/."
         ),
     )
     parser.add_argument(
@@ -121,10 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Planner backend. 'none' runs offline. 'gemini' uses GEMINI_API_KEY.",
     )
     parser.add_argument(
-        "--max-iterations", type=int, default=3, help="Cap on self-critique loop cycles."
+        "--max-iterations", type=int, default=3, help="Plan attempts allowed, the first included."
     )
     # User overrides (FR-022)
-    parser.add_argument("--target", help="Target column. Asked interactively if ambiguous.")
+    parser.add_argument(
+        "--target", help="Target column. If missing, the run stops and asks for it (exit 3)."
+    )
     parser.add_argument("--task", choices=("regression", "classification"), help="Force task.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (NFR-004).")
     parser.add_argument(

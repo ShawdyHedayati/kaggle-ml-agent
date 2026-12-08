@@ -14,3 +14,4 @@ here once resolved, then update the code/docs.
 | 7 | **Repo admin:** can we get admin on the sponsor repo to enable branch protection, or will the sponsor apply it? Is the org on a plan that supports protection for private repos? | Guardrails on main | |
 | 8 | **Metric:** is min(precision, recall) @ 15% the primary optimization target for regression, or reported alongside MAE/RMSE/R²? | Model selection logic | |
 | 9 | **Dataset:** a specific "Car Dataset" Kaggle ref for the Phase 2 milestone? | Fixtures + demo | |
+| 10 | **Resume (FR-019):** snapshots, the node registry and the search cache are built, but resuming a run isn't. Can FR-019 be recorded as deferred for this term? | Acceptance matrix in `docs/acceptance.md` | |

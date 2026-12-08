@@ -32,6 +32,10 @@ run = 'uv run pytest -m "not llm" --cov=kaggle_ml_agent --cov-report=term-missin
 description = "Offline demo run on the bundled fixture (new run under artifacts/ each time)"
 run = "uv run python agent_cli.py --dataset tests/fixtures/cars_small.csv --target price --provider none"
 
+[tasks.demo-graph]
+description = "Same offline demo through the graph runner (the acceptance run)"
+run = "uv run python agent_cli.py --dataset tests/fixtures/cars_small.csv --target price --provider none --runner graph"
+
 [tasks.demo-datasets]
 description = "Offline runs on the car fixture plus four scikit-learn datasets, one line each"
 run = "uv run python scripts/demo_datasets.py"

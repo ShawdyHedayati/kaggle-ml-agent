@@ -1,7 +1,7 @@
 # Planner comparison: rule-based vs. Gemini
 
 - Owner: Area A (Bellarose)
-- Status: Driver and offline runs available. Live Gemini results pending.
+- Status: Driver and offline results recorded. Live Gemini results pending.
 - Requirements: FR-006, FR-008, NFR-001, NFR-005, NFR-008. Sponsor delivery plan, step 4.
 - Code: `src/kaggle_ml_agent/planner_comparison.py`
 - Tests: `tests/unit/test_planner_comparison.py`
@@ -47,7 +47,7 @@ Both are generated from scikit-learn, so no download or committed data is needed
 | Dataset | Task | Target | Why it's included |
 | -- | -- | -- | -- |
 | `diabetes` | Regression, 442 rows, 10 numeric features | `target` | Plain regression; compared on MAE. |
-| `imbalanced_churn` | Classification, 1,000 rows, 8 features, about 13% "yes" | `churned` | Below the 20% imbalance line. A plan that scores on accuracy or skips stratification shows up here. Generated with `make_classification(weights=[0.89], flip_y=0.03, class_sep=0.6, random_state=7)` so models land around 0.8 macro F1 instead of near 1.0. |
+| `imbalanced_churn` | Classification, 1,000 rows, 8 features, about 13% "yes" | `churned` | Below the 20% imbalance line. A plan that scores on accuracy or skips stratification shows up here. Generated with `make_classification(weights=[0.89], flip_y=0.03, class_sep=0.6, random_state=7)` so models land well below 1.0 macro F1 (the rule-based plan gets 0.89). |
 
 ## Commands
 
@@ -109,6 +109,18 @@ code is 1 only if a case crashed.
 
 ## Results
 
-Pending. Offline `rules-1` results come from `mise run compare-planners`. Live Gemini
-results need an authorized run with `--live`; record the date, commit, `GEMINI_MODEL`, and
-`--repeats` here when they exist. No claim of improvement is made until then.
+**Offline, 2026-12-07** (`mise run compare-planners`, seed 42, one repeat, Windows):
+
+| dataset | mode | status | metric | final | vs. baseline |
+| -- | -- | -- | -- | -- | -- |
+| diabetes | rules-1 | completed | MAE | 42.857 | 21.150 better |
+| diabetes | gemini-1, gemini-revise | skipped | MAE | n/a | n/a |
+| imbalanced_churn | rules-1 | completed | macro F1 | 0.887 | 0.421 better |
+| imbalanced_churn | gemini-1, gemini-revise | skipped | macro F1 | n/a | n/a |
+
+The same numbers came out on Linux, so the rule-based rows are reproducible across
+platforms.
+
+**Live Gemini: pending.** It needs an authorized run with `--live`; record the date,
+commit, `GEMINI_MODEL`, and `--repeats` here when it exists. No claim of improvement is
+made until then.

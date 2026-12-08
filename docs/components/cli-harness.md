@@ -285,7 +285,10 @@ reused from the cache, several CSVs ask the user to pick, picking by name or sub
 and each download error keeps its failure class. `test_workflow_harness.py` runs a Kaggle
 ref end to end with the fake downloader.
 
-`tests/integration/test_smoke.py` runs the CLI end to end on the fixture (NFR-008).
+`tests/integration/test_smoke.py` runs the CLI end to end on the fixture (NFR-008), and
+through the graph runner checks every node's transition event, the input manifest and
+the `evidence.json` digests, plus the missing-target pause (exit code 3 with the
+question saved). `mise run demo-graph` is the same graph run by hand.
 
 `tests/integration/test_no_secrets.py` (NFR-006, #24) sets fake Gemini and Kaggle keys,
 then checks that no file in the run folder contains them after an offline run, after a
@@ -320,6 +323,8 @@ scikit-learn datasets offline and prints one line each.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-12-08: graph-runner acceptance tests, `mise run demo-graph`, and `--state-file`,
+  `--target` and `--max-iterations` help that matches behavior
 - 2026-12-07: status updated for the docs freeze
 - 2026-12-07: NFR-006 no-secrets test and ownership note (#24)
 - 2026-11-26: assign rows before feature profiling; development CV locks the final
