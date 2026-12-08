@@ -1,6 +1,7 @@
 # Architecture
 
-> Status: v0 design. Update this file in the same PR as any change that makes it wrong.
+> Status: final design for the Fall 2026 term (docs freeze, 2026-12-07). Update this file
+> in the same PR as any change that makes it wrong.
 
 ## Layers
 
