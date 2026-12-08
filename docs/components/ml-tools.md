@@ -1,9 +1,9 @@
 # Scikit-Learn ML Tools
 
 - Owner: Area C (Kyle)
-- Status: In progress (Sprint 1 tools, log-transform target, quantile scaling,
-  feature importances and FR-015 diagnostics implemented; the min(precision, recall)
-  metric is waiting on open question 8)
+- Status: Implemented for this term (Sprint 1 tools, log-transform target, quantile
+  scaling, validated parameter grids, feature importances and FR-015 diagnostics). The
+  min(precision, recall) metric is deferred until the sponsor defines it (#57).
 - Requirements: FR-003, FR-004, FR-005, FR-007, FR-009 to FR-015, NFR-002, NFR-004
 
 ## Purpose
@@ -452,3 +452,4 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   and each CV fold (#56)
 - 2026-11-23: `feature_importances` reads through the log1p `TransformedTargetRegressor`
   wrapper; RandomForest overfitting note in Known limitations (PR #58 review)
+- 2026-12-07: status updated for the docs freeze

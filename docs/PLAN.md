@@ -33,11 +33,11 @@ PM responsibilities:
 
 | Area | Owner | Backup | Summary |
 | -- | -- | -- | -- |
-| A. LLM prompts & 4 supervisors | Bellarose (@BellaroseJardin) | TBD | pydantic-ai, plan generation, critique gates |
+| A. LLM prompts & 4 supervisors | Bellarose (@BellaroseJardin) | Isak | pydantic-ai, plan generation, critique gates |
 | B. pydantic-graph state machine + contracts | Isak (@sakerogrejer), confirmed | Kyle | nodes, transitions, retries, ask_user, `models.py` |
 | C. scikit-learn ML tools | Kyle (@kyle-bertrand), confirmed | Spencer | EDA, preprocessing, fitting, CV, metrics |
 | D. Memory, JSONL, compaction | Spencer (@spencerpcode-cmd), confirmed | Shawdy | event log, snapshots, resume, compaction |
-| E. CLI, Kaggle, harness, E2E tests, repo infra | Shawdy | TBD | integration lead for the code |
+| E. CLI, Kaggle, harness, E2E tests, repo infra | Shawdy | Bellarose | integration lead for the code |
 
 Backups review the owner's PRs and could pick up the work. Suggested rotation:
 A backs up E, B backs up A, C backs up B, D backs up C, E backs up D.
@@ -70,7 +70,7 @@ Goal: everyone can build, test, and open a PR. Roles picked. Biggest unknowns sp
 - [x] PM: send sponsor questions from `open-questions.md` (answers still to be recorded there)
 - [x] All: clone, `mise run setup`, `mise run check` green on your machine (Windows + Mac/Linux)
 - [x] All: open a tiny PR (add your name to the table above) to practice the workflow
-- [ ] B: review and merge v0 contracts in `agents/models.py` with input from everyone
+- [x] B: review and merge v0 contracts in `agents/models.py` with input from everyone
 
 **Feasibility spikes** (timeboxed, 2 to 4 hours each, results in `docs/spikes/`):
 - [x] A: which LLMs can we actually reach? (Ollama on our laptops, sponsor key, HPC)
@@ -81,7 +81,8 @@ Goal: everyone can build, test, and open a PR. Roles picked. Biggest unknowns sp
 - [ ] D: what does a JSONL log for one fake run look like, and how many tokens is it?
   (in progress: minimal 8-event run measured; the multi-iteration numbers are still an estimate, see `docs/spikes/0001-sprint0-feasibility.md`)
 - [ ] E (Shawdy): Kaggle API download works on Windows and Mac; FastMCP hello-world
-  (not written up yet, spike 0001 section is empty)
+  (not written up; the Kaggle download shipped in #45, and FastMCP stays an optional
+  extra pending the sponsor's answer)
 
 Spike results decide whether Sprint 1 goes as written.
 
@@ -90,41 +91,78 @@ Goal: pure-Python pipeline works end to end with no graph and no LLM.
 - [x] C: `profile_dataset`, `infer_task`, plus `ml_tools/schemas.py` (ADR 0003) (#26)
 - [x] C: `build_preprocessor`, `split_data`, baselines, `search_and_fit`, `evaluate` (#27)
 - [x] D: `JsonlRunStore` append/read and snapshots (#17), `RunStore` protocol additions (#33)
-- [ ] D: SQLite run index (not started)
+- [ ] D: SQLite run index (not started; see Future work)
 - [x] B: node definitions + transitions table in docs, graph skeleton with stub nodes (#31)
 - [x] A: offline planner (`provider="none"`), plan schema, pre-execution gate (deterministic)
 - [x] E: `--state-file` aligned with the run store layout (#21)
 - [x] E: CLI wiring to the harness, input manifest with SHA-256 (FR-002), linear runner (#42)
-- [ ] E: Kaggle download (in review, #45)
+- [x] E: Kaggle download (#45)
 
 ### Sprint 2: Orchestrator (Oct 19 to Nov 1)
 Goal: graph runs the full offline pipeline and writes JSONL + snapshot.
 **Milestone: car dataset cleaned and modeled with no manual steps (proposal Phase 2).**
-- [ ] B: all 9 nodes live, bounded retries, ask_user pause/resume (#46)
+- [x] B: all 9 nodes live, bounded retries, ask_user pause (#46, #67); resume is Future work
 - [ ] D: snapshot save/load, resume from checkpoint (FR-019)
-  (snapshots in #17 and node registry in #36 are merged; resume waits on B's `resume_workflow`)
-- [ ] C: min(precision, recall) @15% custom metric, feature importances
+  (snapshots #17, node registry #36 and the fingerprint cache #71 are merged; resume
+  itself is Future work)
+- [x] C: feature importances and FR-015 diagnostics (#58)
+- [ ] C: min(precision, recall) @15% custom metric (deferred, #57: the sponsor never
+  defined it)
 - [x] E: offline E2E integration test in CI (`tests/integration/test_smoke.py`, #42)
 
 ### Sprint 3: LLM + self-critique (Nov 2 to Nov 15)
 Goal: live planner and 4 supervisors with bounded revision loop.
 **Milestone: demonstrate R² improvement across iterations (e.g. ~0.26 to ~0.79).**
+(Changed by ADR 0006: revisions now happen only at the plan gate, before any test
+score exists, so the final score can't be tuned across iterations. The planner
+comparison in #73 measures plan quality instead.)
 - [x] A: pydantic-ai planner, 4 supervisors, exponential backoff (#35, #39, #40).
   The CLI can use Gemini for planning.
-- [ ] D: compaction at ~8k tokens without losing audit evidence
-- [ ] C: log-transform target, QuantileTransformer option
-- [ ] B + A: test proving LLM text cannot bypass a failed deterministic gate (NFR-003)
-  (A's side is tested in #35; B's routing on the real gates is #46)
+- [x] D: compaction at ~8k tokens without losing audit evidence (#66)
+- [x] C: log-transform target, QuantileTransformer option (#54, #59, #64)
+- [x] B + A: test proving LLM text cannot bypass a failed deterministic gate (NFR-003)
+  (A's side in #35, B's routing on the real gates in #46/#67)
 
 ### Sprint 4: Hardening (Nov 16 to Nov 29, Thanksgiving week is light)
-- [ ] ELI5 summary, artifact bundle with digests, failure classification (FR-021, FR-023)
+- [x] ELI5 summary, artifact bundle with digests, failure classification (FR-021, FR-023)
+  (fixed-rule summary, `evidence.json` from ADR 0008 in #74, failure classes in #42)
 - [x] Leakage test, reproducibility test (two identical runs), no-secrets-in-logs test (NFR-006, #24)
 - [x] HPC run if access is granted (offline demo on `cpu001`, see `docs/hpc.md`)
 
 ### Sprint 5: Delivery (Nov 30 to Dec 11)
-- [ ] Docs freeze: every component doc reflects real behavior, worked example in README
+- [x] Docs freeze: every component doc reflects real behavior, worked example in README
 - [ ] Acceptance run: `mise run setup / test / lint / demo` on a clean machine
 - [ ] Final presentation and handoff
+
+## Future work
+
+Where the project stops at the end of Fall 2026, with the issue or PR that has the detail.
+
+- **Resume a paused or crashed run (FR-019).** Snapshots, the node registry and the
+  fingerprint cache exist; the graph's `resume_workflow` and the harness wiring don't.
+  Use the git commit or a digest of `src/` as the cache's `code_version` (#71 review).
+- **Wire `diagnose` and `feature_importances` into the outcome gate and report** (#58).
+  After ADR 0006 only the CV winner is scored on test, so compare candidates on
+  development CV.
+- **Judge fold stability on the log scale for log1p targets** (#65). The cars dataset is
+  rejected today for raw-scale fold variance.
+- **LightGBM on the estimator allow-list** (#55).
+- **min(precision, recall) @ 15%** once the sponsor defines it (#57, open question 8).
+- **Live Gemini results for the planner comparison** (#72), and recording failed and
+  retried Gemini calls in `planner_calls` (#74 review).
+- **SQLite run index** (Sprint 1, not started).
+- **HPC**: paused per the professor and mentor; `docs/hpc.md` has what worked.
+
+## Reusable pieces
+
+Things built here that carry over to other projects (mentor feedback, Nov 24):
+
+- The repo template: mise + uv, pre-commit hooks (Conventional Commits, dataset and `.env`
+  blocking, detect-secrets), CI with lint, two-OS tests, secrets scan and a docs check.
+- `scripts/check_commit_msg.py` and `scripts/create-labels.sh`.
+- The review loop: export PR diffs, review against `main`, post with
+  `gh pr review --body-file`, merge with `gh pr merge --squash --match-head-commit`.
+- The component doc template in `docs/standards/documentation.md` and the ADR template.
 
 ## Integration contracts
 

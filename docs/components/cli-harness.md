@@ -1,9 +1,9 @@
 # CLI, Kaggle Integration & Harness
 
 - Owner: Area E (Shawdy)
-- Status: Partially implemented. The CLI runs the whole offline pipeline through a linear
-  runner in the harness, from a local CSV or a Kaggle dataset. Resume and the graph runner
-  are not implemented.
+- Status: Implemented for this term. The CLI runs the whole pipeline from a local CSV or a
+  Kaggle dataset through the linear runner (default) or the graph runner, offline or with
+  Gemini planning, and writes verifiable run evidence. Resume is not implemented.
 - Requirements: proposal section 4 (mandatory flags), FR-002, FR-018, FR-019, FR-021, FR-022, FR-023,
   NFR-008, NFR-014
 
@@ -320,6 +320,7 @@ scikit-learn datasets offline and prints one line each.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-12-07: status updated for the docs freeze
 - 2026-12-07: NFR-006 no-secrets test and ownership note (#24)
 - 2026-11-26: assign rows before feature profiling; development CV locks the final
   winner, and final evaluation cannot trigger another plan (ADR 0006)
