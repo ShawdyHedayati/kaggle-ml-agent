@@ -248,3 +248,5 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-11-27: reject unsupported executor settings and enforce the combined fit budget
   before execution (ADR 0007)
 - 2026-12-05: controlled planner comparison, rule-based vs. Gemini (sponsor plan step 4)
+- 2026-12-07: the offline summary names the CV-picked model instead of counting candidates,
+  since only the winner is scored on test (ADR 0006)

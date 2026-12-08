@@ -716,8 +716,9 @@ def offline_summary(
     else:
         guess = "always guesses the most common class"
     text = (
-        f"We tried {len(candidates)} models to predict {target}. The best was "
-        f"{model.estimator}, with {metric} {score:.2f} on rows it never saw in training. "
+        # Only the CV winner reaches the test set (ADR 0006), so don't count candidates here.
+        f"Cross-validation picked {model.estimator} to predict {target}. It scored "
+        f"{metric} {score:.2f} on rows it never saw in training. "
         f"A baseline that {guess} got {base_score:.2f}."
     )
     # The accuracy trap: say why the run wasn't graded on accuracy.
