@@ -13,7 +13,7 @@ from kaggle_ml_agent.ml_tools.preprocessing import build_preprocessor, split_dat
 
 CANDIDATES = [
     ("Ridge", {"alpha": [0.1, 1.0, 10.0]}),
-    ("RandomForest", {"n_estimators": [50], "max_depth": [5, None]}),
+    ("RandomForest", {"n_estimators": [50], "max_depth": [5, 20]}),
 ]
 
 

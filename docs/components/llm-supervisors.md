@@ -1,8 +1,8 @@
 # LLM Prompts & Supervisors
 
 - Owner: Area A (Bellarose)
-- Status: Partial. Offline planner, live planner, and all four gates are implemented.
-  The live planner can't build a model from `--provider` yet.
+- Status: Offline and Gemini planning are available through the CLI, with four
+  deterministic gates.
 - Requirements: FR-2.1, FR-2.2, FR-005, FR-006, FR-007, FR-008, FR-010, FR-011, FR-012,
   FR-4.1, FR-6.1, NFR-003, NFR-4, NFR-008, NFR-2
 
@@ -18,18 +18,20 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 | `ProfileInput` | pydantic model (`agents/plan_generator.py`) | The planner's view of the dataset profile. Same field names as Area C's `DatasetProfile`, plus `n_classes`. |
 | `is_imbalanced` | `(profile: ProfileInput) -> bool` | Whether the minority class is under the imbalance line, scaled for multi-class. |
 | `offline_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | Fixed rules, deterministic. |
+| `scoring_for` | `(profile: ProfileInput) -> list[str]` | CV scoring from the task and class balance, in priority order. |
 | `profile_input_from` | `(profile: DatasetProfile, framing: TaskInference) -> ProfileInput` | Planner input from Area C's results. Raises if the framing still needs confirming. |
 | `generate_plan` | `(profile: ProfileInput, config: RunConfig) -> ExecutionPlan` | `provider="none"` calls `offline_plan`. Any other provider raises `NotImplementedError` pointing at `agenerate_plan`. |
-| `agenerate_plan` | `async (profile, config, feedback=(), model=None) -> ExecutionPlan` | What the graph's Plan node awaits. Offline for `provider="none"`, otherwise `live_plan` with the given model. |
+| `agenerate_plan` | `async (profile, config, feedback=(), model=None) -> ExecutionPlan` | Offline for `provider="none"`, otherwise `live_plan` with the given model. |
 | `live_plan` | `async (profile, config, model, feedback=()) -> ExecutionPlan` | Asks a pydantic-ai model for a plan. |
 | `build_plan_prompt` | `(profile, config, feedback=()) -> str` | The user prompt: profile facts and every earlier review, oldest first. |
 | `with_backoff` | `async (call, *, max_attempts=4, base_delay=1.0) -> T` | NFR-2 retry with exponential backoff. |
 | `review_plan` | `(plan, profile, config, iteration=0) -> SupervisorReview` | Plan gate (FR-008). |
 | `review_pre_execution` | `(dataset_path, plan) -> SupervisorReview` | Pre-execution gate. Reads the CSV header only. |
 | `EvaluationInput` | pydantic model (`agents/supervisors.py`) | Stand-in for Area C's `EvaluationReport`, same field names. Holds `MetricInput` and `CVScoreInput`. |
+| `DevelopmentReviewInput` | pydantic model (`agents/supervisors.py`) | CV-only selection boundary; contains no final metrics, labels, or predictions. |
 | `review_outcome` | `(candidates, baseline, plan, config, iteration=0, errors=()) -> SupervisorReview` | Outcome gate (FR-6.1 gate 3). |
 | `FinalSummary` | pydantic model (`agents/supervisors.py`) | The claims the run makes at the end (best model, headline metric, scores, baseline) plus a plain-language `text`. |
-| `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary, for `provider="none"`. Call it after the outcome gate accepts. |
+| `offline_summary` | `(candidates, baseline, plan, warnings=()) -> FinalSummary` | Fixed-rule summary for all providers. Call it after the outcome gate accepts. |
 | `review_final_answer` | `(summary, candidates, baseline, plan, outcome, config, iteration=0) -> SupervisorReview` | Final answer gate (FR-6.1 gate 4). |
 | `GATES` | `tuple[str, ...]` | `plan`, `pre_execution`, `outcome`, `final_answer`. |
 
@@ -45,7 +47,8 @@ dataset, or mutates data. It returns plans and `SupervisorReview` verdicts only.
 The schema bounds what a plan can contain, so out-of-range values fail validation:
 - Estimators: `Ridge`, `Lasso`, `RandomForest`, `LightGBM`, `LogisticRegression`.
 - Baseline: `DummyRegressor` or `DummyClassifier`.
-- CV: `KFold`, `StratifiedKFold`, or `GroupKFold`; `n_splits` is 3 or 5;
+- CV: `KFold` or `StratifiedKFold`; `GroupKFold` is rejected because no group column
+  is part of the plan. `n_splits` is 3 or 5;
   `max_param_combinations` is at most 10.
 - Each candidate records interpretability, cost, assumptions, and scaling/outlier
   sensitivity (FR-006). The scaling decision carries a reason (FR-010).
@@ -75,6 +78,10 @@ The schema bounds what a plan can contain, so out-of-range values fail validatio
 - Provider errors go through `with_backoff`: 408, 429 and 5xx responses and connection
   errors are retried after 1s, 2s, then 4s. Any other HTTP error fails straight away.
 - The plan is a proposal. It still goes through `review_plan` like an offline plan.
+  Accepted scoring is passed to sklearn unchanged; unsupported or unsuitable metrics
+  are rejected by deterministic checks before fitting.
+- Winner selection converts each fit result to `DevelopmentReviewInput` and ranks only
+  CV means. A missing development selection metric cannot fall back to test scores.
 
 ### Plan gate (`review_plan`)
 Deterministic checks, all collected before a verdict:
@@ -84,18 +91,28 @@ Deterministic checks, all collected before a verdict:
 3. If `is_imbalanced(profile)`: CV must be stratified and the split must be stratified.
    The line is `IMBALANCE_THRESHOLD` (0.20) for two classes, scaled to
    `0.20 * 2 / n_classes` for more, so 10 classes trips at 4%.
-4. Each candidate's grid size (product of value-list lengths) is within
-   `cv.max_param_combinations`.
-5. Scaling is on if any candidate is Ridge, Lasso, or LogisticRegression.
-6. `split.random_state` equals `config.seed`.
-7. Scoring fits the task: regression needs an MAE/MSE/RMSE metric and `r2`;
-   classification needs `accuracy` and an F1 variant. On imbalanced data the first
-   metric has to be an F1 variant or ROC-AUC. On classification the first metric also has
-   to be one Area C's `evaluate` reports (`COMPARABLE_METRICS`), since the outcome gate
-   compares on it.
+4. Search is `GridSearchCV`; `RandomizedSearchCV` and `GroupKFold` are rejected as not
+   implemented. Scoring must fit the task, class balance, and outcome-gate comparisons;
+   the accepted primary scorer is passed to sklearn unchanged.
+5. Candidate grids must use allowlisted parameter names and bounded values. Duplicate,
+   empty, overlarge, or resource-heavy options are rejected with evidence.
+6. Each candidate's grid size (product of value-list lengths) is within its cap, and the
+   baseline plus all candidate grids total no more than 10 combinations.
+7. `split.random_state` equals `config.seed`; the fixed 80/20 policy and task
+   stratification must also match.
+8. Plan target and task match deterministic task framing; feature exclusions must name
+   profiled features and are applied by the executor.
+9. Scaling is on if any candidate is Ridge, Lasso, or LogisticRegression.
+10. Each candidate is one Area C can fit, from `supported_candidates(task)`, which reads
+   Kyle's `ESTIMATORS`. LightGBM isn't on it yet (#41). The planner prompt lists the
+   same models.
 
-No findings: `ACCEPT`. Findings with `iteration < config.max_iterations`: `REVISE`.
+No findings: `ACCEPT`. Findings with `iteration + 1 < config.max_iterations`: `REVISE`.
+`max_iterations` counts plan attempts, the same as the graph.
 Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidence line.
+The executor records the actual split, CV settings, search counts, and fit-budget
+charges. A failed search consumes the full grid-by-fold reservation and its refits,
+even if sklearn stopped partway through the search.
 
 ### Pre-execution gate (`review_pre_execution`)
 - Reads only the header row, as `utf-8-sig` so a BOM from Excel doesn't end up in
@@ -109,7 +126,7 @@ Findings with the budget spent: `REJECT`, with a "Revision budget spent" evidenc
 ### Outcome gate (`review_outcome`)
 Runs after `evaluate`, before anything is reported. Deterministic checks, all
 collected before a verdict:
-1. Any step error passed in `errors` asks for a retry (FR-6.1).
+1. Any step error passed in `errors` is recorded with remediation evidence.
 2. Every report (baseline and candidates) is for the plan's task type.
 3. The baseline is the one the plan named.
 4. Every planned candidate has an evaluation, and nothing was evaluated that the plan
@@ -117,21 +134,23 @@ collected before a verdict:
 5. Each report has the required test metrics: `mae`, `rmse`, `r2` for regression;
    `accuracy`, `f1_macro` for classification. A metric with no value needs an
    `unavailable_reason` (FR-014).
-6. The best candidate beats the baseline on the compare metric: `r2` for regression,
-   and for classification the plan's first `cv.scoring` metric (`f1_macro` on
-   imbalanced data). A tie counts as not beating it. Every compare metric is higher is
-   better. If a plan reaches the gate with a classification metric `evaluate` doesn't
-   report, like `neg_log_loss`, the gate returns `REVISE` instead of comparing on it.
-7. Regression only: the best candidate's test `r2` is not below 0 (FR-6.1).
+6. The winner is selected by development CV means: `r2` for regression, and for
+   classification the plan's first `cv.scoring` metric (`f1_macro` on imbalanced
+   data). The locked winner must beat the baseline on the final test metric. If CV
+   lacks the selection metric, no candidate is selected and the run is rejected;
+   test metrics never act as a selection fallback.
+7. The final test metrics remain diagnostics and a terminal outcome check. Regression
+   only: a final test `r2` below 0 rejects the run; it cannot trigger replanning.
 8. The best candidate's CV std on the compare metric is at most `FOLD_STD_LIMIT`
-   (0.10). Skipped if the search didn't score that metric.
+   (0.10). This is development evidence; any resulting non-accept decision at the
+   outcome gate is terminal.
 
 There's no train/test gap check. The sponsor advised against it (2026-10-27): a tree
 model with a bigger gap can still have the better test score, and a gap check would
 throw it out. Fold variation is the overfitting signal instead.
 
-No findings: `ACCEPT`. Otherwise `REVISE`, or `REJECT` once `config.max_iterations` is
-spent, the same as the plan gate.
+No findings: `ACCEPT`. Any finding returns terminal `REJECT`. Final test evidence
+never returns to the planner, and `max_iterations` applies only before fitting.
 
 ### Final answer gate (`review_final_answer`)
 Runs inside `persist`, before the summary is shown. Checks each claim in the
@@ -164,11 +183,14 @@ spent.
 
 ## Configuration
 - `RunConfig.provider`: `"none"` runs offline. Anything else needs a model passed to
-  `agenerate_plan`.
+  `agenerate_plan`. For `--provider gemini`, the harness passes a Google model
+  configured with `GEMINI_API_KEY` and optional `GEMINI_MODEL`. See the
+  [Gemini quickstart](../../README.md#run-with-gemini).
 - `MAX_ATTEMPTS` (4), `BASE_DELAY_SECONDS` (1.0), `RETRY_STATUS` in `plan_generator.py`:
   backoff settings.
 - `RunConfig.seed`: copied into the plan and checked by the plan gate.
-- `RunConfig.max_iterations`: revision budget for the plan gate and the outcome gate.
+- `RunConfig.max_iterations`: revision budget for pre-evaluation plan review. The
+  outcome gate's revise/reject is terminal after final scoring.
 - `IMBALANCE_THRESHOLD` in `plan_generator.py` (re-exported from `supervisors.py`): 0.20
   for two classes. Our choice, confirmed by the sponsor on 2026-10-27.
 - `REQUIRED_METRICS` in `supervisors.py`: test metrics the outcome gate requires.
@@ -181,27 +203,27 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
   rejection of an unknown estimator, a fold count of 7, and a search budget of 50.
 - `tests/unit/test_supervisors.py`: each plan-gate check (including estimator vs. task in
   both directions) and the pre-execution gate cases, including a CSV with a BOM.
-- `tests/unit/test_outcome_gate.py`: each outcome-gate check, the revision budget, and a
+- `tests/unit/test_outcome_gate.py`: each outcome-gate check, terminal rejection, and a
   report shaped like Area C's `EvaluationReport`.
 - `tests/unit/test_live_planner.py`: the live planner against pydantic-ai's
   `FunctionModel`: parsing, feedback in the prompt, schema retries, backoff timing, no
   retry on a 400, and `provider="none"` never calling the model.
 
 ## Known limitations
-- The live planner needs a model passed in. Building one from `--provider` (for Ollama,
-  locally or on the HPC) needs the `openai` extra for pydantic-ai, which is a
-  `pyproject.toml` change and comes in its own PR.
-- There's no test against a real model yet.
+- The automated suite mocks provider responses and runs without network access.
 - The final summary is fixed-rule only. A live, model-written summary would go through
   the same gate.
 - No train-vs-test check yet. The sponsor suggested using one only to make the
   agent try heavier regularization, not to fail a run. Area C's results don't include
   train scores yet.
-- The outcome gate isn't wired into the graph yet. That's Area B's `review_result` node.
+- Final test evidence may produce a terminal rejection. It cannot be sent back to an
+  LLM planner or used for another fit (ADR 0006).
 - `ProfileInput` stays the planner's own input. `profile_input_from` builds it from Area C's
   `DatasetProfile` and `TaskInference` (ADR 0003).
 
 ## Changelog
+- 2026-11-26: select the reported winner from development CV; final test metrics may
+  reject the run but cannot return to the planner (ADR 0006)
 - 2026-09-29: scaffold created
 - 2026-10-14: offline planner, plan schema, plan gate, and pre-execution gate
 - 2026-10-14: plan gate checks estimator vs. task; pre-execution gate handles a BOM
@@ -213,3 +235,7 @@ All offline. Shared fixtures are in `tests/unit/conftest.py`.
 - 2026-11-17: `profile_input_from` builds the planner input from Area C's profile and framing
 - 2026-11-17: planner prompt gets every earlier review, not just the last
 - 2026-11-17: final answer gate and the offline summary
+- 2026-11-21: plan gate and prompt only allow models Area C can fit (#41); the revision
+  budget counts plan attempts, like the graph
+- 2026-11-27: reject unsupported executor settings and enforce the combined fit budget
+  before execution (ADR 0007)

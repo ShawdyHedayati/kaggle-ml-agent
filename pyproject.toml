@@ -9,7 +9,7 @@ dependencies = [
     "scikit-learn>=1.5",
     "lightgbm>=4.3",
     "pydantic>=2.7",
-    "pydantic-ai-slim",
+    "pydantic-ai-slim[google]",
     "pydantic-graph",
     "kaggle",
     "python-dotenv>=1.0",

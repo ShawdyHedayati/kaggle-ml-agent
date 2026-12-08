@@ -216,7 +216,7 @@ def _full_run(df, framing, seed, estimator, grid):
     [
         # RandomForest uses random_state internally (bootstrap rows, feature
         # sampling), so it proves the seed reaches the estimator too.
-        (TaskType.REGRESSION, "RandomForest", {"n_estimators": [15], "max_depth": [3, None]}),
+        (TaskType.REGRESSION, "RandomForest", {"n_estimators": [15], "max_depth": [3, 20]}),
         (TaskType.REGRESSION, "Ridge", {"alpha": [0.1, 1.0]}),
         # Stratified split and StratifiedKFold.
         (TaskType.CLASSIFICATION, "RandomForest", {"n_estimators": [15]}),

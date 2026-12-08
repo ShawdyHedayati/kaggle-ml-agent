@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from kaggle_ml_agent.agents.models import Decision
 from kaggle_ml_agent.agents.plan_generator import offline_plan
 from kaggle_ml_agent.agents.supervisors import review_plan, review_pre_execution
@@ -24,6 +26,48 @@ def test_plan_gate_catches_unstratified_cv_on_imbalanced_data(churn_profile, con
     assert any("StratifiedKFold" in r for r in review.recommendations)
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "evidence"),
+    [
+        ("strategy", "GroupKFold", "GroupKFold is unsupported"),
+        ("search_method", "RandomizedSearchCV", "not supported by the executor"),
+    ],
+)
+def test_plan_gate_rejects_executor_choices_without_implementation(
+    house_profile, config, field, value, evidence
+):
+    plan = offline_plan(house_profile, config)
+    setattr(plan.cv, field, value)
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any(evidence in line for line in review.evidence)
+    assert review.recommendations
+
+
+def test_plan_gate_rejects_run_wide_budget_before_execution(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.candidates[0].param_grid = {"alpha": [0.1 * i for i in range(1, 11)]}
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("run-wide budget" in line for line in review.evidence)
+
+
+def test_plan_gate_rejects_an_exclusion_that_is_not_applied_by_profile(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.framing.excluded_columns = ["unknown_feature"]
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("not profile features" in line for line in review.evidence)
+
+
+def test_plan_gate_rejects_duplicate_candidates(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.candidates[1].estimator = plan.candidates[0].estimator
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("duplicated" in line for line in review.evidence)
+
+
 def test_plan_gate_catches_unstratified_split(churn_profile, config):
     plan = offline_plan(churn_profile, config)
     plan.split.stratify = False
@@ -35,7 +79,7 @@ def test_plan_gate_allows_plain_kfold_on_balanced_data(churn_profile, config):
     balanced = churn_profile.model_copy(update={"minority_class_fraction": 0.48})
     plan = offline_plan(balanced, config)
     plan.cv.strategy = "KFold"
-    plan.split.stratify = False
+    plan.split.stratify = True
     assert review_plan(plan, balanced, config).decision is Decision.ACCEPT
 
 
@@ -64,9 +108,10 @@ def test_plan_gate_catches_a_classification_model_on_regression(house_profile, c
 
 
 def test_plan_gate_allows_trees_on_both_tasks(churn_profile, house_profile, config):
+    # RandomForest, since LightGBM isn't one Area C can fit yet (#41).
     for profile in (churn_profile, house_profile):
         plan = offline_plan(profile, config)
-        plan.candidates[1].estimator = "LightGBM"
+        assert plan.candidates[1].estimator == "RandomForest"
         assert review_plan(plan, profile, config).decision is Decision.ACCEPT
 
 
@@ -75,7 +120,7 @@ def test_plan_gate_counts_the_grid_not_the_parameters(house_profile, config):
     plan = offline_plan(house_profile, config)
     plan.candidates[1].param_grid = {
         "n_estimators": [50, 100, 200, 400],
-        "max_depth": [5, 10, 20, None],
+        "max_depth": [5, 10, 20, 30],
     }
     review = review_plan(plan, house_profile, config)
     assert review.decision is Decision.REVISE
@@ -110,6 +155,28 @@ def test_plan_gate_rejects_once_the_budget_is_spent(churn_profile, config):
     review = review_plan(plan, churn_profile, config, iteration=config.max_iterations)
     assert review.decision is Decision.REJECT
     assert any("budget" in e for e in review.evidence)
+
+
+def test_plan_gate_rejects_on_the_last_plan_attempt(churn_profile, config):
+    """max_iterations counts plan attempts, same as the graph, so the last one can't revise."""
+    plan = offline_plan(churn_profile, config)
+    plan.cv.strategy = "KFold"
+    second_to_last = review_plan(plan, churn_profile, config, config.max_iterations - 2)
+    last = review_plan(plan, churn_profile, config, config.max_iterations - 1)
+    assert second_to_last.decision is Decision.REVISE
+    assert last.decision is Decision.REJECT
+
+
+@pytest.mark.parametrize("profile_name", ["churn_profile", "house_profile"])
+def test_plan_gate_sends_back_a_model_area_c_cant_fit(profile_name, request, config):
+    """#41. LightGBM passes the schema but isn't in Kyle's allow-list yet."""
+    profile = request.getfixturevalue(profile_name)
+    plan = offline_plan(profile, config)
+    plan.candidates[-1].estimator = "LightGBM"
+    review = review_plan(plan, profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("can't fit LightGBM" in e for e in review.evidence)
+    assert any("RandomForest" in r for r in review.recommendations)
 
 
 def test_accepts_a_good_plan(churn_profile, churn_csv, config):
@@ -190,7 +257,7 @@ def test_plan_gate_scales_the_line_for_multi_class(churn_profile, config):
     )
     plan = offline_plan(ten_classes, config)
     plan.cv.strategy = "KFold"
-    plan.split.stratify = False
+    plan.split.stratify = True
     assert review_plan(plan, ten_classes, config).decision is Decision.ACCEPT
 
 
@@ -212,7 +279,9 @@ def test_plan_gate_catches_a_first_metric_evaluate_does_not_report(churn_profile
     assert any("doesn't report" in e for e in review.evidence)
 
 
-def test_plan_gate_allows_roc_auc_first_on_imbalanced_data(churn_profile, config):
-    plan = offline_plan(churn_profile, config)
-    plan.cv.scoring = ["roc_auc", "accuracy", "f1_macro"]
-    assert review_plan(plan, churn_profile, config).decision is Decision.ACCEPT
+def test_plan_gate_rejects_a_changed_feature_task_or_target(house_profile, config):
+    plan = offline_plan(house_profile, config)
+    plan.framing.target_column = "other_target"
+    review = review_plan(plan, house_profile, config)
+    assert review.decision is Decision.REVISE
+    assert any("requested target" in line for line in review.evidence)

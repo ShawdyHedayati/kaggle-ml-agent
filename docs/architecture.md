@@ -58,16 +58,17 @@ inside `persist` before the summary is shown.
 
 ```
 artifacts/<run_id>/
-  manifest.json            input digests, config, versions, seed
+  manifest.json            input file identity, encoding, size, and SHA-256
   execution_memory.jsonl   append-only events
   scratchpad.json          latest WorkflowState snapshot
-  eda.json
-  plan.json + reviews.json
-  cv_results.json
-  metrics.json
-  model.joblib
-  report.md                final ELI5 summary
+  summary.json             effective plan, execution, evaluations, reviews, outcome
+  report.md                human-readable run result
+  evidence.json            versions, lock/input digests, metrics, artifact hashes
 ```
+
+`evidence.json` hashes finalized artifacts and excludes itself and the append-only
+event log. See [ADR 0008](adr/0008-verifiable-run-evidence.md) and the
+[CLI harness artifact guide](components/cli-harness.md) for the verification procedure.
 
 ## Designed for expansion
 

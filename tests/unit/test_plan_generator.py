@@ -53,7 +53,7 @@ def test_search_budget_is_capped(churn_profile, config):
 
 
 def test_live_provider_not_implemented_yet(churn_profile):
-    live = RunConfig(dataset="x.csv", provider="gemini-3.8-flash")
+    live = RunConfig(dataset="x.csv", provider="gemini")
     with pytest.raises(NotImplementedError):
         generate_plan(churn_profile, live)
 

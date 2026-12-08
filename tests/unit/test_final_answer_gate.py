@@ -7,6 +7,7 @@ import pytest
 from kaggle_ml_agent.agents.models import Decision, SupervisorReview, TaskType
 from kaggle_ml_agent.agents.plan_generator import offline_plan
 from kaggle_ml_agent.agents.supervisors import (
+    CVScoreInput,
     EvaluationInput,
     MetricInput,
     offline_summary,
@@ -26,6 +27,7 @@ def _regression(estimator, r2):
             MetricInput(name="rmse", value=15.0),
             MetricInput(name="r2", value=r2),
         ],
+        cv_scores={"r2": CVScoreInput(mean=r2, std=0.01, folds=[r2, r2, r2])},
     )
 
 
@@ -38,6 +40,10 @@ def _classification(estimator, f1, accuracy):
             MetricInput(name="accuracy", value=accuracy),
             MetricInput(name="f1_macro", value=f1),
         ],
+        cv_scores={
+            "f1_macro": CVScoreInput(mean=f1, std=0.01, folds=[f1, f1, f1]),
+            "accuracy": CVScoreInput(mean=accuracy, std=0.01, folds=[accuracy, accuracy, accuracy]),
+        },
     )
 
 

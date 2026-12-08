@@ -96,6 +96,10 @@ class CoercionReport(BaseModel):
     n_converted: int
     n_failed: int
     failed_examples: list[str] = Field(default_factory=list)
+    # The unit stripped from the values ("hp", "km/h"), if they had one.
+    unit: str | None = None
+    # Values written as a range ("70-85 hp"), stored as the midpoint.
+    n_ranges: int = 0
 
 
 class TaskInference(BaseModel):

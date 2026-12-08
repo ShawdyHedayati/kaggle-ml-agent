@@ -10,8 +10,9 @@
 The deterministic ML executor. It profiles the dataset (schema checks and EDA),
 frames the task as regression or classification, builds leakage-safe preprocessing
 inside sklearn `Pipeline` / `ColumnTransformer`, splits the data with a recorded seed
-(`random_state=42`), fits a Dummy baseline plus a bounded search (<= 10 param combos,
-3-fold CV), and computes metrics and diagnostics. Every tool is a pure, typed function
+(`random_state=42`), fits a Dummy baseline plus a bounded search (at most 10 parameter
+combinations across the complete run, including the baseline, with 3 or 5 folds), and
+computes metrics and diagnostics. Every tool is a pure, typed function
 registered with `@register_tool` so the graph can call it by name.
 
 It is not responsible for deciding *which* plan to run (Area A proposes, gates
@@ -41,15 +42,16 @@ downloading data (Area E). It never executes LLM-generated code.
 | `register_tool` | `(name: str) -> Callable[[F], F]` | Decorator; raises `ValueError` on duplicate name |
 | `get_tool` | `(name: str) -> Callable[..., Any]` | Raises `KeyError` if unknown |
 | `list_tools` | `() -> list[str]` | Sorted registered names |
-| `load_csv` | `(path: str \| Path) -> pd.DataFrame` | Strips a UTF-8 BOM and spaces after delimiters. Raises `ValueError` on duplicate header names. |
-| `coerce_numeric_columns` | `(df, columns: list[str]) -> tuple[pd.DataFrame, list[CoercionReport]]` | Strips `$`, `,` and spaces, converts to float. Returns a copy. |
+| `load_csv` | `(path: str \| Path, encoding: str = "utf-8-sig") -> pd.DataFrame` | Strips a UTF-8 BOM and spaces after delimiters. Raises `ValueError` on duplicate header names, `UnicodeDecodeError` if the file isn't in `encoding`. |
+| `coerce_numeric_columns` | `(df, columns: list[str], units=None) -> tuple[pd.DataFrame, list[CoercionReport]]` | Reads currency, thousands separators, units (`963 hp`) and ranges (`70-85 hp` as the midpoint) into floats. The harness fits the unit choice on development rows and applies it to all rows. Returns a copy. |
 | `profile_dataset` | `(df, target: str \| None = None, max_categories: int = 20) -> DatasetProfile` | FR-003 schema checks + FR-004 EDA. |
 | `infer_task` | `(profile, task: TaskType \| None = None, max_classes: int = 20) -> TaskInference` | FR-005 framing with evidence. |
 | `build_preprocessor` | `(numeric_columns, categorical_columns, config: PreprocessingConfig \| None = None) -> ColumnTransformer` | Unfitted. FR-010. |
-| `split_data` | `(df, framing: TaskInference, test_size=0.2, seed=42, stratify: bool \| None = None) -> DataSplit` | FR-011. |
+| `assign_split_positions` | `(df, target_column, task=None, test_size=0.2, seed=42) -> (train_positions, test_positions)` | Assign rows before feature profiling; missing-target rows are excluded. |
+| `split_data` | `(df, framing: TaskInference, test_size=0.2, seed=42, stratify: bool \| None = None, assigned_positions=None) -> DataSplit` | FR-011; reuses harness-assigned membership when supplied. |
 | `build_baseline` | `(task: TaskType) -> str` | `DummyRegressor` or `DummyClassifier` (FR-007). |
 | `make_estimator` | `(name: str, task: TaskType, seed: int = 42) -> BaseEstimator` | Allow-list lookup. Not a registered tool. |
-| `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10, target_transform="none") -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). |
+| `search_and_fit` | `(split, preprocessor, estimator: str, param_grid=None, cv_folds=3, scoring=None, max_combinations=10, target_transform="none", cv_strategy=None) -> FittedModel` | `GridSearchCV` on the whole pipeline (FR-012, FR-013). `cv_strategy` accepts `KFold` or `StratifiedKFold`; unknown scorers, invalid fold counts, unsupported parameters, and expensive values fail before fitting. |
 | `evaluate` | `(fitted: FittedModel, split: DataSplit) -> EvaluationReport` | FR-014 test metrics. |
 | `EvaluationReport.value` | `(name: str) -> float \| None` | Metric lookup helper. |
 | `feature_importances` | `(fitted: FittedModel) -> FeatureImportanceReport` | FR-4.2. The model's own importances, per input column and per encoded feature. |
@@ -74,6 +76,7 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 | `DatasetProfile` | `n_rows`, `n_columns`, `columns`, `duplicate_column_names`, `n_duplicate_rows`, `constant_columns`, `identifier_columns`, `numeric_like_text_columns`, `target`, `numeric_columns`, `categorical_columns`, `excluded_columns` (name to reason), `has_missing_values`, `minority_class_fraction`, `n_classes`, `observations`, `recommendations` |
 | `ColumnProfile` | `kind` (numeric / categorical / datetime), missingness, `n_unique`, `is_constant`, `is_identifier_like`, `is_numeric_like_text`, `parse_failures`, numeric stats (mean, std, min, max, skew, IQR outlier count), `top_values` |
 | `TargetProfile` | `kind`, `n_missing`, `n_unique`, `is_integer_valued`, `is_numeric_like_text`, `skew`, `class_fractions`, `minority_class_fraction` |
+| `CoercionReport` | `column`, `n_converted`, `n_failed`, `failed_examples`, `unit` (the unit stripped, if any), `n_ranges` (values read as a range midpoint) |
 | `TaskInference` | `task_type`, `target_column`, `needs_confirmation`, `reason`, `evidence`, `numeric_columns`, `categorical_columns`, `excluded_columns` |
 | `PreprocessingConfig` | `numeric_imputation`, `categorical_imputation`, `categorical_encoding`, `unknown_category_handling`, `apply_scaling`, `scaling_method` (`standard` / `quantile`), `target_transform` (`none` / `log1p`). Same option names as Area A's `PreprocessingPlan` (minus `scaling_reason`); `scaling_method` and `target_transform` are new and not in the plan schema yet. |
 | `SplitSummary` | `target_column`, `task_type`, `feature_columns`, `n_train`, `n_test`, `n_dropped_missing_target`, `test_size`, `random_state`, `stratified`, `note` |
@@ -89,12 +92,22 @@ Registered tool names: `load_csv`, `coerce_numeric_columns`, `profile_dataset`,
 dataclasses, not JSON. Store their `summary` / `result` in state and logs.
 
 ## Behavior
-The intended order, which the graph (Area B) will run:
+
+### Development and final evaluation boundary
+
+The harness fixes train/test row positions from the target before profiling feature
+statistics. Missing-target rows are omitted, duplicate index labels remain safe, and
+classification labels are used only to stratify the assignment when feasible. The
+harness profiles development rows and learns numeric-text unit choices there; fitted
+preprocessing remains inside each CV training fold. Final test rows are evaluated
+after candidate settings are fixed and are not used to choose the reported winner.
+The harness order:
 
 ```mermaid
 flowchart LR
-    load[load_csv] --> profile[profile_dataset]
-    profile -->|numeric_like_text_columns| coerce[coerce_numeric_columns]
+    load[load_csv] --> assign[assign_split_positions]
+    assign -->|development rows| profile[profile_dataset]
+    profile -->|development-fitted unit rules| coerce[coerce_numeric_columns]
     coerce --> profile
     profile --> infer[infer_task]
     infer -->|needs_confirmation| ask[ask_user, Area B]
@@ -262,7 +275,20 @@ All raise `ValueError` with a message the user can act on (FR-003, FR-005).
 | No candidates, or candidates with a different task type from the baseline | `diagnose` |
 
 Values that fail to parse in `coerce_numeric_columns` do not raise. They become
-missing and are counted in `CoercionReport.n_failed`.
+missing and are counted in `CoercionReport.n_failed`. That includes values with a
+different unit from the rest of the column (`100 kWh` in a column of `cc`): the
+column's unit is its most common one, and a bare number goes with any unit.
+
+Numbers written as text are matched after lowercasing and removing commas and spaces:
+an optional minus, an optional currency sign (`$`, `€`, `£`), a number, optionally a
+range (`-`, an en dash, or `to`) and a second number, then an optional unit made of
+letters, `/`, `%` or `°`. A column counts as numeric-like text when at least
+`NUMERIC_LIKE_FRACTION` of its values match this way. On top of that:
+- A range only counts when it goes up and has a unit or currency sign (`70-85 hp`,
+  `$20,000 - $25,000`). So `2020-01` and `123-456` are not ranges and stay text.
+- `k`, `m` and `b` after a currency amount are multipliers: `$900k` is 900000 and
+  `$1.2M` is 1200000. Without a currency sign they're units (`1.2 m` stays metres).
+- Two numbers separated only by a space (`12 34`) don't parse.
 
 `search_and_fit` uses `error_score="raise"`, so a fit that fails inside CV raises
 instead of being scored as NaN. Undefined metrics in `evaluate` never raise; they
@@ -345,6 +371,13 @@ from the split, so one `--seed` controls the whole run.
 All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 
 ## Known limitations
+- Number parsing assumes `,` is a thousands separator, so a European decimal comma
+  (`1,5 l`) reads as 15. Scientific notation in text (`1e5`) doesn't parse.
+- A range is read as its midpoint, which hides how wide it was.
+- These don't parse and count as failures: accounting negatives (`(500)`), ranges with
+  no unit or currency sign (`-10 - -5`, `10-20`), space as a thousands separator
+  (`1 200`), values with notes (`300 km/h (est.)`, `86 hp / 89 hp`), and money ranges
+  with size suffixes (`$1M - $2M`).
 - Datetime columns are profiled but always excluded from features.
 - Group-aware or time-aware leakage (FR-011) is not detected.
 - Identifier detection is a heuristic. A genuinely high-cardinality feature with
@@ -358,7 +391,15 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   worse (test R² 0.91 to 0.85), as expected for an unskewed target; its benefit is
   on skewed targets like the full car dataset in spike 0001.
 - Group-aware and time-aware CV are not supported (`GroupKFold` in Area A's plan
-  schema has no implementation here).
+  schema is rejected by the plan gate because no group column is configured).
+- Search is `GridSearchCV` only. Each estimator grid is capped at 10 combinations,
+  and the plan gate also caps the baseline plus all candidate grids at 10 combinations
+  for the entire run. This corresponds to at most 50 CV fits and one refit per search
+  (at most five searches). Supported parameter values have estimator-specific bounds; unsupported
+  parameter names are rejected before fitting. Random forest searches bound trees to
+  500 estimators and depth 40; defaults use 100 estimators and depth 20. Linear model
+  iteration and regularization values are also bounded, and incompatible solver options
+  are refused.
 - LightGBM is in Area A's estimator list and the live planner prompt, but not on
   this allow-list yet. A plan that picks it fails in `search_and_fit` with a
   `ValueError` listing the allowed estimators.
@@ -376,6 +417,12 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   `feature_importances` yet; wiring them in belongs to Areas A, B and E.
 
 ## Changelog
+- 2026-11-26: add pre-profile positional split assignment; fit feature profiles and
+  numeric-text unit rules on development rows; score only the CV-selected winner and
+  baseline on the final set (ADR 0006)
+- 2026-11-27: validate supported CV/scoring and parameter options before fitting; bound
+  the combined run grid and estimator costs; use the accepted CV primary metric for
+  development selection (ADR 0007)
 - 2026-09-29: scaffold created
 - 2026-10-14: fixed docstring line length in tools.py
 - 2026-10-14: filled in owner details, purpose, files, and registry interface
@@ -391,6 +438,13 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
   columns no longer crash `SimpleImputer` (PR #27 review)
 - 2026-11-17: `feature_importances` and `diagnose` (FR-015); `search_and_fit` records
   train-fold scores and `evaluate` carries them with the primary metric (#53)
+- 2026-11-17: `load_csv` takes an `encoding` (default unchanged), so the harness can read
+  Windows-1252 files from Kaggle (Area E, #44)
+- 2026-11-17: numbers stored as text can carry units and ranges (`963 hp`, `70-85 hp`,
+  `$20,000 - $25,000`); one unit per column, recorded in `CoercionReport` (Area E, #44)
+- 2026-11-18: review on #45: ranges need to go up and carry a unit or currency, so
+  dates and codes stay text; `$900k` / `$1.2M` are multipliers; spaced numbers and the
+  forms that don't parse are documented
 - 2026-11-17: `PreprocessingConfig.scaling_method` (`quantile` uses `QuantileScaler`)
   and `target_transform`; `search_and_fit(target_transform="log1p")` fits on
   `log1p(y)` with metrics on the original scale (#54)

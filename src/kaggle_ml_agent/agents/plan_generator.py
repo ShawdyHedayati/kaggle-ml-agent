@@ -121,6 +121,24 @@ def is_imbalanced(profile: ProfileInput) -> bool:
     return fraction < IMBALANCE_THRESHOLD * 2 / n_classes
 
 
+def supported_candidates(task: TaskType) -> list[str]:
+    """The candidate estimators Area C can fit for a task, sorted (#41).
+
+    Read from Kyle's `ESTIMATORS` allow-list, so the prompt and the plan gate pick
+    up a new model on their own once he adds it. Baselines aren't included.
+
+    Args:
+        task: Regression or classification.
+
+    Returns:
+        Estimator names, for example `["Lasso", "RandomForest", "Ridge"]`.
+    """
+    # Imported here so loading the planner or the gates doesn't pull in sklearn.
+    from kaggle_ml_agent.ml_tools.modeling import ESTIMATORS
+
+    return sorted(name for name, t in ESTIMATORS if t is task and not name.startswith("Dummy"))
+
+
 def _candidates_for(task: TaskType) -> list[CandidateModel]:
     if task is TaskType.REGRESSION:
         linear = CandidateModel(
@@ -147,7 +165,7 @@ def _candidates_for(task: TaskType) -> list[CandidateModel]:
 
     forest = CandidateModel(
         estimator="RandomForest",
-        param_grid={"n_estimators": [100, 200], "max_depth": [10, None]},
+        param_grid={"n_estimators": [100, 200], "max_depth": [10, 20]},
         interpretability="Medium, feature importances but no coefficients",
         expected_training_cost="Medium",
         assumptions="None about the functional form",
@@ -156,6 +174,13 @@ def _candidates_for(task: TaskType) -> list[CandidateModel]:
         reason="Handles non-linearity and mixed feature types without much tuning",
     )
     return [linear, forest]
+
+
+def scoring_for(profile: ProfileInput) -> list[str]:
+    """Choose the CV scorers from the task and class balance, in priority order."""
+    if profile.task_type is TaskType.REGRESSION:
+        return ["neg_mean_absolute_error", "neg_root_mean_squared_error", "r2"]
+    return ["f1_macro", "accuracy"] if is_imbalanced(profile) else ["accuracy", "f1_macro"]
 
 
 def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
@@ -178,12 +203,9 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
     baseline: Baseline
     if is_classification:
         strategy = "StratifiedKFold"
-        # The first metric picks the winner, so F1 goes first when imbalanced.
-        scoring = ["f1_macro", "accuracy"] if is_imbalanced(profile) else ["accuracy", "f1_macro"]
         baseline = "DummyClassifier"
     else:
         strategy = "KFold"
-        scoring = ["neg_mean_absolute_error", "neg_root_mean_squared_error", "r2"]
         baseline = "DummyRegressor"
 
     return ExecutionPlan(
@@ -212,7 +234,7 @@ def offline_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
             # 1000 is our call, not a requirement. Fewer folds on small data so
             # the test folds aren't tiny.
             n_splits=5 if profile.n_rows >= 1000 else 3,
-            scoring=scoring,
+            scoring=scoring_for(profile),
             search_method="GridSearchCV",
         ),
     )
@@ -305,6 +327,9 @@ def build_plan_prompt(
         f"Categorical columns: {_columns(profile.categorical_columns)}",
         f"Missing values: {'yes' if profile.has_missing_values else 'no'}",
         f"Random seed: {config.seed}",
+        f"CV scoring to copy in order: {', '.join(scoring_for(profile))}",
+        # #41. Only what Area C can fit, from the same list the plan gate checks.
+        f"Models you can use: {', '.join(supported_candidates(profile.task_type))}",
     ]
     # Class balance is what the Sprint 0 spike models got wrong, so spell it out.
     if profile.task_type is TaskType.CLASSIFICATION:
@@ -338,6 +363,7 @@ async def live_plan(
     model: Model | str,
     feedback: Sequence[SupervisorReview] = (),
     *,
+    run_metadata: dict[str, str | None] | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> ExecutionPlan:
     """Ask a model for a plan. The plan gate still decides if it's any good.
@@ -350,6 +376,7 @@ async def live_plan(
         config: The run config.
         model: A pydantic-ai model or model name.
         feedback: The plan gate's reviews of earlier plans, oldest first.
+        run_metadata: Optional destination for provider-reported response metadata.
         sleep: Passed to `with_backoff`.
 
     Returns:
@@ -371,13 +398,16 @@ async def live_plan(
     prompt = build_plan_prompt(profile, config, feedback)
 
     async def ask() -> ExecutionPlan:
-        return (await agent.run(prompt)).output
+        result = await agent.run(prompt)
+        if run_metadata is not None:
+            run_metadata["resolved_model_version"] = result.response.model_name or "unavailable"
+        return result.output
 
     return await with_backoff(ask, sleep=sleep)
 
 
 def generate_plan(profile: ProfileInput, config: RunConfig) -> ExecutionPlan:
-    """Entry point for offline runs. The graph uses `agenerate_plan`."""
+    """Generate an offline plan for the synchronous harness."""
     if config.provider == "none":
         return offline_plan(profile, config)
     raise NotImplementedError(
@@ -391,17 +421,20 @@ async def agenerate_plan(
     config: RunConfig,
     feedback: Sequence[SupervisorReview] = (),
     model: Model | str | None = None,
+    *,
+    run_metadata: dict[str, str | None] | None = None,
 ) -> ExecutionPlan:
-    """Entry point the graph's Plan node awaits.
+    """Generate a plan with an optional model supplied by the caller.
 
     `provider="none"` always uses the offline planner. Otherwise pass a model;
-    building one from `config.provider` isn't wired up yet.
+    the harness supplies one for Gemini.
 
     Args:
         profile: The dataset profile.
         config: The run config.
         feedback: The plan gate's reviews of earlier plans, oldest first.
         model: A pydantic-ai model or model name for the live planner.
+        run_metadata: Optional destination for provider-reported response metadata.
 
     Returns:
         A schema-valid plan.
@@ -417,4 +450,4 @@ async def agenerate_plan(
             f"Building a model for provider={config.provider!r} isn't wired up yet. "
             "Pass model= or use provider='none'."
         )
-    return await live_plan(profile, config, model, feedback)
+    return await live_plan(profile, config, model, feedback, run_metadata=run_metadata)
