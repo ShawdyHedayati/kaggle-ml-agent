@@ -1,6 +1,6 @@
 [project]
 name = "kaggle-ml-agent"
-version = "0.1.0"
+version = "1.0.1"
 description = "Headless, supervised agentic workflow that takes a tabular Kaggle dataset through a reproducible scikit-learn pipeline."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
