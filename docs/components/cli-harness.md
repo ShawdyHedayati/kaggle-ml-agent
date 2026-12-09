@@ -134,7 +134,9 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 1. `ingest`: resolve `--dataset` to a local CSV (see below), load it trying UTF-8, then
    Windows-1252, then Latin-1, and write `manifest.json` (SHA-256, encoding, and the
    Kaggle ref when there is one). A non-UTF-8 file also gets a `warning` event.
-2. `profile`: `profile_dataset`. Numbers stored as text (`$161,000`, `963 hp`,
+2. `profile`: rows that are exact copies of an earlier row (every column equal) are
+   dropped first and counted in the report, so a copy can't be in both training and the
+   final test. Then `profile_dataset`. Numbers stored as text (`$161,000`, `963 hp`,
    `70-85 hp`) are converted with `coerce_numeric_columns`, then profiled again. The
    report lists each converted column with its unit, ranges, and anything that didn't
    parse, plus profiling's recommendations (for example a log target).
@@ -341,6 +343,10 @@ carries it.
 scikit-learn datasets offline and prints one line each.
 
 ## Known limitations
+- Splits are random rows (stratified for classification). Exact duplicate rows are
+  dropped, but rows that are related without being identical, such as several visits by
+  one patient, can still land on both sides. There is no group column or time-based
+  split yet (Future work in `docs/PLAN.md`).
 - Secrets (NFR-006, owned by Area E): keys are read only from the environment when a
   provider client is built, never put in `RunConfig`, `WorkflowState`, events or
   prompts, and unexpected errors are logged by class and stage only (ADR 0008). There
@@ -368,6 +374,8 @@ scikit-learn datasets offline and prints one line each.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-12-08: exact duplicate rows are dropped before the split and reported, after the
+  mentor review showed copies on both sides scoring R² 0.997 on noise
 - 2026-12-08: resume a run paused for `--target` or `--task` by rerunning with the same
   `--state-file` and the answer, on either runner; the console prints the path to use
 - 2026-12-08: graph-runner acceptance tests, `mise run demo-graph`, and `--state-file`,

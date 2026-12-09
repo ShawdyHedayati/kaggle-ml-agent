@@ -71,7 +71,7 @@ Tests are in `tests/unit/` unless the path says otherwise.
 | FR-023 | Failure handling | E | Met | Failure-class tests in `test_workflow_harness.py`, exit codes in `test_cli.py` |
 | FR-024 | Reproducible report | E | Met | `report.md` sections, [sample report](sample-report.md) |
 | NFR-001 | Reproducibility | C, E | Met | `test_runs_are_reproducible`, `test_graph_and_linear_runners_agree` |
-| NFR-002 | Leakage prevention | C | Met | `test_leakage_and_reproducibility.py`, ADR 0006 |
+| NFR-002 | Leakage prevention | C, E | Met | `test_leakage_and_reproducibility.py`, ADR 0006, `test_exact_duplicate_rows_are_dropped_before_the_split`. Related-row grouping is Future work |
 | NFR-003 | Bounded autonomy | A, B | Met | `test_supervisors.py`, `test_workflow_graph.py` |
 | NFR-004 | Execution isolation | C | Met | Estimator and parameter allow-lists in `test_modeling.py`; no generated code runs |
 | NFR-005 | Auditability | D, E | Met | `evidence.json` and the JSONL log, ADR 0008 |
@@ -81,7 +81,7 @@ Tests are in `tests/unit/` unless the path says otherwise.
 | NFR-009 | Performance bounds | C, E | Partial | Row, column, file-size, fold and combination limits (ADR 0007). No wall-clock or memory budget |
 | NFR-010 | Portability | E | Met | CI on Windows and Ubuntu, `mise.toml` |
 | NFR-011 | Maintainability | All | Met | mypy strict and ruff in `mise run check` |
-| NFR-012 | Testability | All | Met | 496 offline tests, 95% line coverage |
+| NFR-012 | Testability | All | Met | 498 offline tests, 95% line coverage |
 | NFR-013 | Observability | D | Met | JSONL events keyed by `run_id` and `seq` |
 | NFR-014 | Usability | E | Pending | The independent walkthrough below |
 | NFR-015 | Dependency discipline | E | Met | `pyproject.toml` and `uv.lock`, pinned pre-commit hooks |

@@ -816,3 +816,34 @@ def test_text_target_that_partly_fails_to_parse_still_runs(tmp_path):
     result = _run(tmp_path, csv, target="price")
 
     assert result.status == "completed", result.summary.get("message")
+
+
+def test_exact_duplicate_rows_are_dropped_before_the_split(tmp_path):
+    # The mentor review's case (2026-12-08): 30 random rows, each repeated 6 times, with
+    # a target that is pure noise. Copies split across training and test scored R² 0.997.
+    # With the copies dropped there is nothing to memorize, so the gate must not accept.
+    rng = np.random.default_rng(103)
+    rows = pd.DataFrame(
+        {
+            "signal_a": rng.normal(size=30),
+            "signal_b": rng.normal(size=30),
+            "outcome": rng.normal(size=30),
+        }
+    )
+    path = _csv(tmp_path, rows.loc[np.repeat(np.arange(30), 6)])
+
+    result = _run(tmp_path, path, target="outcome", task=TaskType.REGRESSION)
+
+    assert result.summary["duplicate_rows_dropped"] == 150
+    assert result.status != "completed"
+    split = result.summary["execution"]["split"]
+    assert split["n_train"] + split["n_test"] == 30
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Dropped 150 exact duplicate row(s)" in report
+
+
+def test_data_without_duplicates_reports_none(cars_csv, tmp_path):
+    result = _run(tmp_path, cars_csv, target="price")
+
+    assert "duplicate_rows_dropped" not in result.summary
+    assert "## Duplicate rows" not in (result.run_dir / "report.md").read_text(encoding="utf-8")
