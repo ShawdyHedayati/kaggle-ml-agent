@@ -92,25 +92,27 @@ Tests are in `tests/unit/` unless the path says otherwise.
 Done by a teammate who didn't build the harness, on a clean checkout. Fill in the
 blanks and commit the result to this page.
 
-- Tester: ______ Date: ______ Release commit: ______
-- Platform: ______ `mise --version`: ______ `uv --version`: ______
-  `uv run python --version`: ______
+- Tester: Spencer Purcell Date: 2026-12-08 Release commit: 3b9920c (v1.0.0)
+- Platform: Windows 11 Pro (10.0.26300) `mise --version`: 2026.12.0 `uv --version`: 0.13.13
+  `uv run python --version`: 3.12.16
+- Steps 2, 3, 7, 8 and 13 were run on 3b9920c (v1.0.0). The rest were first run on
+  e6f1b18, before the resume change (#85), and weren't repeated.
 
 | # | What | Command | Exit code | Notes |
 | -- | -- | -- | -- | -- |
-| 1 | Setup | `mise run setup` | | |
-| 2 | Checks | `mise run check` | | |
-| 3 | Graph demo | `mise run demo-graph` | | Run folder: |
-| 4 | Verify a digest | Steps under "Acceptance runbook" | | Match? |
-| 5 | No keys, offline | Rename `.env` away, repeat step 3 | | |
-| 6 | Path with spaces | Copy the fixture to `my data/cars.csv`, run with `--dataset "my data/cars.csv" --target price` | | |
-| 7 | Missing target | Run step 3's command without `--target` | expect 3 | Question shown? |
-| 8 | Existing run | Run with the same `--state-file` twice | expect 4 | Message clear? |
-| 9 | Find the outputs | From the CLI output alone, open `report.md` and `execution_memory.jsonl` | | |
-| 10 | Kaggle datasets | `--dataset mirichoi0218/insurance --target charges` | | Outcome: |
-| 11 | | `--dataset blastchar/telco-customer-churn --target Churn` | | Outcome: |
-| 12 | | `--dataset abdulmalik1518/cars-datasets-2025 --target "Cars Prices"` | | Expected: `rejected` by the outcome gate, with its reasons listed (#65) |
-| 13 | Resume | After step 7, rerun the same command with `--target price` and the `--state-file` it printed | expect 0 | Same scores as step 3? |
+| 1 | Setup | `mise run setup` | 0 | Fresh clone, mise installed with `winget install jdx.mise`. Installs Python 3.12.16, uv, deps and both hooks. After setup, bare `uv` isn't on PATH in PowerShell; later steps used `mise exec -- uv ...` (#89) |
+| 2 | Checks | `mise run check` | 0 | 496 passed, 1 sklearn warning ("y_pred contains classes not in y_true") in 153.87s |
+| 3 | Graph demo | `mise run demo-graph` | 0 | Run folder: `artifacts\a9503a430df242948cc63ecb5e9bda41`. `completed`; Ridge R² 0.914 vs baseline -1.118, matches the sample report |
+| 4 | Verify a digest | Steps under "Acceptance runbook" | 0 | Match? Yes, `report.md` SHA-256 equals the value in `evidence.json` |
+| 5 | No keys, offline | Rename `.env` away, repeat step 3 | 0 | No `.env` in a fresh clone, so step 3 already ran with no keys. Re-ran `mise run demo-graph` with the network disconnected: `completed`, same metrics |
+| 6 | Path with spaces | Copy the fixture to `my data/cars.csv`, run with `--dataset "my data/cars.csv" --target price` | 0 | `completed`, same metrics as step 3 |
+| 7 | Missing target | Run step 3's command without `--target` | 3 | Question shown? Yes: `needs_input`, "Which column is the target? Pass --target. Columns: ['year', 'mileage', 'engine_size', 'price', 'make', 'fuel']", then "to resume, rerun with the answer and --state-file artifacts\3fb8dcb9e7054288bf6c2407de8e6df0\scratchpad.json" |
+| 8 | Existing run | Run with the same `--state-file` twice | 0, then 4 | Message clear? Yes: "Run 'run8' already exists under runs and isn't waiting for an answer, so it can't be resumed. Pick a new run folder or leave out --state-file." |
+| 9 | Find the outputs | From the CLI output alone, open `report.md` and `execution_memory.jsonl` | 0 | The `artifacts:` line printed the folder; both files there, plus `evidence.json`, `manifest.json`, `summary.json`, `scratchpad.json` |
+| 10 | Kaggle datasets | `--dataset mirichoi0218/insurance --target charges` | 0 | Outcome: `completed`; RandomForest R² 0.876 vs baseline -0.098 |
+| 11 | | `--dataset blastchar/telco-customer-churn --target Churn` | 0 | Outcome: `completed`; LogisticRegression balanced accuracy 0.727, ROC AUC 0.841 vs baseline 0.500 / 0.500 (accuracy 0.806 vs 0.735) |
+| 12 | | `--dataset abdulmalik1518/cars-datasets-2025 --target "Cars Prices"` | 1 | Expected: `rejected` by the outcome gate, with its reasons listed (#65). Got it: RandomForest R² -0.178 vs baseline -0.029, test R² below 0, and fold swing (std 0.17; folds 0.38, 0.74, 0.74) |
+| 13 | Resume | After step 7, rerun the same command with `--target price` and the `--state-file` it printed | 0 | Same scores as step 3? Yes: run `3fb8dcb9…` resumed and `completed`; Ridge R² 0.914 vs baseline -1.118 |
 
 Steps 10 to 12 need a Kaggle token in `.env`. Record what happened, including
 rejections; those are results, not failures. Anything else unexpected goes into an
