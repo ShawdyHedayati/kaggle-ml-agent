@@ -506,6 +506,16 @@ def ingest(ctx: RunContext) -> None:
 def profile(ctx: RunContext) -> None:
     """Lock row membership, then profile only development rows (FR-003, FR-004)."""
     df = _need(ctx.df, "The data")
+    # Exact copies of a row (every column equal) are dropped before the split. Rows are
+    # split at random, so copies would otherwise land in training and in the final test,
+    # and the test score would reward memorizing them (mentor review, 2026-12-08). Rows
+    # that are related but not identical (one patient's visits) need a group column,
+    # which isn't supported yet.
+    duplicated = df.duplicated(keep="first")
+    if n_duplicates := int(duplicated.sum()):
+        df = df.loc[~duplicated]
+        ctx.summary["duplicate_rows_dropped"] = n_duplicates
+        ctx.emit("warning", {"duplicate_rows_dropped": n_duplicates})
     target = ctx.config.target
     if target is not None:
         try:
@@ -1085,6 +1095,13 @@ def render_report(summary: dict[str, Any]) -> str:
     if profile and profile["recommendations"]:
         lines += ["## Recommendations from profiling"]
         lines += [f"- {r}" for r in profile["recommendations"]]
+        lines += [""]
+    if dropped := summary.get("duplicate_rows_dropped"):
+        lines += ["## Duplicate rows"]
+        lines += [
+            f"- Dropped {dropped} exact duplicate row(s) before the split, so no copy can be "
+            "in both training and the final test."
+        ]
         lines += [""]
     if coerced := summary.get("coerced_columns"):
         lines += ["## Numbers read from text"]

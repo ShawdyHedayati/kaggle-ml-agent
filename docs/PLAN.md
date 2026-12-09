@@ -153,6 +153,10 @@ Where the project stops at the end of Fall 2026, with the issue or PR that has t
 - **min(precision, recall) @ 15%** once the sponsor defines it (#57, open question 8).
 - **Live Gemini results for the planner comparison** (#72), and recording failed and
   retried Gemini calls in `planner_calls` (#74 review).
+- **Group-aware and time-based splits** (mentor review, 2026-12-08). Exact duplicate rows
+  are dropped before the split, but related rows (one patient's visits, one customer's
+  orders) need a `--group-column` with group-aware holdout and CV, and dated data needs
+  a split that trains on earlier rows and tests on later ones.
 - **SQLite run index** (Sprint 1, not started).
 - **HPC**: paused per the professor and mentor; `docs/hpc.md` has what worked.
 
