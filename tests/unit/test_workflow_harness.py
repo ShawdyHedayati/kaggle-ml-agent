@@ -798,3 +798,21 @@ def test_a_dataset_question_is_not_resumable(cars_csv, tmp_path):
     assert "resume_state_file" not in first.summary
     with pytest.raises(harness.StageError, match="isn't waiting for an answer"):
         harness.run(config, tmp_path / "runs", "k", downloader=downloader)
+
+
+def test_text_target_that_partly_fails_to_parse_still_runs(tmp_path):
+    # Regression for the Kaggle cars dataset: "$" prices are coerced to numbers after the
+    # split is fixed (ADR 0006). A few unparseable prices become missing then, and those
+    # rows must be dropped instead of reaching the fit as NaN.
+    rng = np.random.default_rng(0)
+    size = rng.uniform(1, 5, 80)
+    price = [f"${int(20000 + 8000 * s):,}" for s in size]
+    price[3] = price[41] = "Call for price"
+    csv = tmp_path / "cars.csv"
+    pd.DataFrame({"engine": size, "doors": rng.integers(2, 5, 80), "price": price}).to_csv(
+        csv, index=False
+    )
+
+    result = _run(tmp_path, csv, target="price")
+
+    assert result.status == "completed", result.summary.get("message")
