@@ -64,7 +64,7 @@ Tests are in `tests/unit/` unless the path says otherwise.
 | FR-016 | Result review gate | A | Met | `test_outcome_gate.py`, `test_final_answer_gate.py` |
 | FR-017 | Explicit state graph | B | Met | `test_workflow_graph.py`, `tests/integration/test_smoke.py` |
 | FR-018 | Stateful memory | D | Met | `test_jsonl_memory.py`, transition events in `test_smoke.py` |
-| FR-019 | Resume | B, D, E | Not met | Snapshots, node registry and search cache exist (`test_node_registry.py`, `test_fingerprint.py`); resume itself isn't built. Needs a sponsor decision to defer |
+| FR-019 | Resume | B, D, E | Partial | A run paused at `ask_user` resumes with the answer on either runner (#85: `test_resume_with_the_target_completes`, `test_resumed_run_matches_a_fresh_run`, `test_workflow_graph.py`). Resume after a crash is deferred, approved by Tommy on 2026-12-08 (open question 10) |
 | FR-020 | Compaction | D | Met | `test_compaction.py` (implemented; not triggered automatically) |
 | FR-021 | Artifact bundle | E | Met | `test_evidence_binds_final_artifacts_and_records_metrics`, `test_rejected_run_keeps_evidence_and_artifact_digests` |
 | FR-022 | User control | E | Partial | `--target`, `--task`, `--seed`, `--max-iterations`. No CLI overrides yet for excluded columns, split, metrics or budget |
@@ -81,7 +81,7 @@ Tests are in `tests/unit/` unless the path says otherwise.
 | NFR-009 | Performance bounds | C, E | Partial | Row, column, file-size, fold and combination limits (ADR 0007). No wall-clock or memory budget |
 | NFR-010 | Portability | E | Met | CI on Windows and Ubuntu, `mise.toml` |
 | NFR-011 | Maintainability | All | Met | mypy strict and ruff in `mise run check` |
-| NFR-012 | Testability | All | Met | 477 offline tests, 95% line coverage |
+| NFR-012 | Testability | All | Met | 496 offline tests, 95% line coverage |
 | NFR-013 | Observability | D | Met | JSONL events keyed by `run_id` and `seq` |
 | NFR-014 | Usability | E | Pending | The independent walkthrough below |
 | NFR-015 | Dependency discipline | E | Met | `pyproject.toml` and `uv.lock`, pinned pre-commit hooks |
@@ -109,7 +109,8 @@ blanks and commit the result to this page.
 | 9 | Find the outputs | From the CLI output alone, open `report.md` and `execution_memory.jsonl` | | |
 | 10 | Kaggle datasets | `--dataset mirichoi0218/insurance --target charges` | | Outcome: |
 | 11 | | `--dataset blastchar/telco-customer-churn --target Churn` | | Outcome: |
-| 12 | | `--dataset abdulmalik1518/cars-datasets-2025 --target "Cars Prices"` | | Expected: rejected for fold instability (#65) |
+| 12 | | `--dataset abdulmalik1518/cars-datasets-2025 --target "Cars Prices"` | | Expected: `rejected` by the outcome gate, with its reasons listed (#65) |
+| 13 | Resume | After step 7, rerun the same command with `--target price` and the `--state-file` it printed | expect 0 | Same scores as step 3? |
 
 Steps 10 to 12 need a Kaggle token in `.env`. Record what happened, including
 rejections; those are results, not failures. Anything else unexpected goes into an
@@ -120,8 +121,11 @@ issue with the exact command.
 1. **Successful graph run.** `mise run demo-graph`. Open `report.md`: the split happens
    first, the plan passes its gate, and only the CV winner is scored on test. Verify one
    digest against `evidence.json`.
-2. **Controlled clarification.** Run the same command without `--target`. The run stops
-   with exit code 3 and asks which column to predict; nothing is fitted.
+2. **Controlled clarification and resume.** Run the same command without `--target`. The
+   run stops with exit code 3, asks which column to predict and prints the `--state-file`
+   to resume with; nothing is fitted. Rerun with `--target price` and that `--state-file`:
+   the run resumes from the question, goes back through the split, and gets the same
+   scores as step 1.
 3. **Planner comparison.** `mise run compare-planners`, then open `results.md`. Offline,
    the Gemini rows are listed as skipped instead of hidden.
 
@@ -130,7 +134,7 @@ Each student explains one design decision and the test or result behind it:
 | Student | Decision | Evidence |
 | -- | -- | -- |
 | Bellarose (A) | Plans are checked by a deterministic gate before fitting, with bounded revisions; the planner comparison holds everything but the planner fixed | `test_supervisors.py`, `test_planner_comparison.py` |
-| Isak (B) | The graph routes only on typed decisions, and a final test result can never send the run back to planning | `test_workflow_graph.py`, `test_graph_and_linear_runners_agree` |
+| Isak (B) | The graph routes only on typed decisions, a final test result can never send the run back to planning, and a paused run resumes back through `ingest` so the split still comes first | `test_workflow_graph.py`, `test_graph_and_linear_runners_agree`, `test_resumed_run_matches_a_fresh_run` |
 | Kyle (C) | Preprocessing is fit inside each CV fold, and search is bounded by an allow-list and a budget | `test_leakage_and_reproducibility.py`, `test_modeling.py` |
 | Spencer (D) | The event log is append-only and snapshots are atomic, so a crash never leaves half-written state | `test_jsonl_memory.py`, `test_compaction.py` |
 | Shawdy (E) | Every run writes evidence another person can verify, and secrets never reach it | `evidence.json`, `test_no_secrets.py` |
@@ -138,6 +142,5 @@ Each student explains one design decision and the test or result behind it:
 ## Still to do before the release tag
 
 - The independent walkthrough above, and fixes for anything it finds.
-- A sponsor decision on FR-019 (resume), recorded in `docs/open-questions.md`.
 - Team review of this page, then tag the reviewed commit, for example
   `git tag -a v1.0.0 -m "Fall 2026 capstone release"` and `git push origin v1.0.0`.

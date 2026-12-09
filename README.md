@@ -51,6 +51,9 @@ What happened, in order (every step is in `report.md` and the event log):
 7. **Evidence:** `summary.json`, `report.md` and `evidence.json`, with digests you can
    check (ADR 0008).
 
+If a run stops to ask for something (exit code 3, for example no `--target`), rerun the
+same command with the answer and the `--state-file` it prints, and it resumes.
+
 `mise run demo-datasets` runs the same pipeline on four more datasets, and
 `mise run compare-planners` compares the rule-based and Gemini planners.
 
