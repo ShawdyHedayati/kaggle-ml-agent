@@ -227,7 +227,7 @@ Verify a bound file by recomputing SHA-256 and comparing it with `evidence.json`
 ```json
 {
   "schema_version": 1,
-  "code_version": "0.1.0",
+  "code_version": "1.0.1",
   "dependency_lock_sha256": "<sha256>",
   "input_sha256": "<sha256>",
   "planner": {
@@ -374,6 +374,7 @@ scikit-learn datasets offline and prints one line each.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-12-08: package version set to 1.0.1 to match the release tag
 - 2026-12-08: exact duplicate rows are dropped before the split and reported, after the
   mentor review showed copies on both sides scoring R² 0.997 on noise
 - 2026-12-08: resume a run paused for `--target` or `--task` by rerunning with the same

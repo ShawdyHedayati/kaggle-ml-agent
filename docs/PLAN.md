@@ -132,7 +132,8 @@ comparison in #73 measures plan quality instead.)
 
 ### Sprint 5: Delivery (Nov 30 to Dec 11)
 - [x] Docs freeze: every component doc reflects real behavior, worked example in README
-- [ ] Acceptance run: `mise run setup / test / lint / demo` on a clean machine
+- [x] Acceptance run: `mise run setup / test / lint / demo` on a clean machine
+  (Spencer's walkthrough, #91; `docs/acceptance.md`)
 - [ ] Final presentation and handoff
 
 ## Future work
