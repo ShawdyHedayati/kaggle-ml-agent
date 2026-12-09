@@ -20,6 +20,11 @@ mise run check                  # lint + tests, should be green
 mise run demo                   # offline run on the bundled fixture
 ```
 
+On Windows PowerShell, `mise run` works right away but a bare `uv` isn't on your PATH.
+Either prefix commands with `mise exec --` (for example
+`mise exec -- uv run python agent_cli.py --help`), or run
+`mise activate pwsh | Out-String | Invoke-Expression` once per terminal.
+
 ## Worked example
 
 The bundled fixture is 60 synthetic cars with a `price` target. Offline, no keys needed:
