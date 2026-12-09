@@ -1,8 +1,8 @@
 # Capstone acceptance and handoff
 
 - Owner: Area E (Shawdy), with every area owner for their rows
-- Status: Candidate. The matrix is filled in; the independent walkthrough and the
-  release tag are still to do (see the bottom of this page).
+- Status: Released. v1.0.0 (2026-12-08) passed the independent walkthrough below;
+  v1.0.1 drops exact duplicate rows before the split (mentor review, #88).
 - Requirements: every FR and NFR in [the sponsor requirements](sponsor/requirements.md),
   checked against its Verification and Acceptance Matrix
 
@@ -83,7 +83,7 @@ Tests are in `tests/unit/` unless the path says otherwise.
 | NFR-011 | Maintainability | All | Met | mypy strict and ruff in `mise run check` |
 | NFR-012 | Testability | All | Met | 498 offline tests, 95% line coverage |
 | NFR-013 | Observability | D | Met | JSONL events keyed by `run_id` and `seq` |
-| NFR-014 | Usability | E | Pending | The independent walkthrough below |
+| NFR-014 | Usability | E | Met | Independent walkthrough below: all 13 steps passed on a fresh Windows 11 clone (2026-12-08). Its two papercuts are fixed in the docs (#89) |
 | NFR-015 | Dependency discipline | E | Met | `pyproject.toml` and `uv.lock`, pinned pre-commit hooks |
 | NFR-016 | Documentation | All | Met | README worked example, component docs, ADRs 0001 to 0008 |
 
@@ -97,6 +97,10 @@ blanks and commit the result to this page.
   `uv run python --version`: 3.12.16
 - Steps 2, 3, 7, 8 and 13 were run on 3b9920c (v1.0.0). The rest were first run on
   e6f1b18, before the resume change (#85), and weren't repeated.
+
+Steps 6 to 13 list only the flags. The full command is
+`mise exec -- uv run python agent_cli.py <flags>`, for example
+`mise exec -- uv run python agent_cli.py --dataset "my data/cars.csv" --target price`.
 
 | # | What | Command | Exit code | Notes |
 | -- | -- | -- | -- | -- |
@@ -141,8 +145,8 @@ Each student explains one design decision and the test or result behind it:
 | Spencer (D) | The event log is append-only and snapshots are atomic, so a crash never leaves half-written state | `test_jsonl_memory.py`, `test_compaction.py` |
 | Shawdy (E) | Every run writes evidence another person can verify, and secrets never reach it | `evidence.json`, `test_no_secrets.py` |
 
-## Still to do before the release tag
+## Releases
 
-- The independent walkthrough above, and fixes for anything it finds.
-- Team review of this page, then tag the reviewed commit, for example
-  `git tag -a v1.0.0 -m "Fall 2026 capstone release"` and `git push origin v1.0.0`.
+- **v1.0.0** (2026-12-08): the release the walkthrough above was run against.
+- **v1.0.1** (2026-12-08): exact duplicate rows are dropped before the split, after the
+  mentor review showed copies on both sides of the split scoring R² 0.997 on noise (#88).
