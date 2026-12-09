@@ -3,7 +3,8 @@
 - Owner: Area B (Isak)
 - Status: Wired. Every node calls its harness stage and routes on the stage's typed
   `Decision`; `--runner graph` matches `--runner linear` on the bundled fixture.
-  Resume is not implemented, and the CLI still defaults to `--runner linear`.
+  A run paused at `ask_user` resumes from its saved pending node once the user answers.
+  Resuming after a crash is not implemented. The CLI still defaults to `--runner linear`.
 - Requirements: FR-017 (explicit nodes), FR-018 (transition events), FR-019 (resume),
   FR-6.2 (ask_user), NFR-007 (bounded retries), NFR-003 (LLM cannot bypass a gate)
 
@@ -11,7 +12,8 @@
 Orchestrates one run of the workflow as an explicit pydantic-graph state machine.
 It defines the nine workflow nodes (`ingest` through `persist`), the legal
 transitions between them, and the bounded retry/replan loops. It also pauses the run
-for `ask_user` when the target or task is ambiguous and continues it afterwards.
+for `ask_user` when the target or task is ambiguous, and resumes it from that node
+once the user answers.
 It carries a `WorkflowState` through the run and emits an `Event` for every transition.
 
 It does **not**:
@@ -33,15 +35,18 @@ All in `src/kaggle_ml_agent/agents/workflow_graph.py`.
 | `WorkflowNode` | `class WorkflowNode(BaseNode[WorkflowState, GraphDeps, WorkflowState])` | Base for every node. `name` is the snake_case stage name and is also the graph node ID. `enter(ctx)` records the transition. `call_stage(ctx)` enters and runs the stage; `call_gate(ctx)` does the same and requires a `Decision` back. |
 | Node classes | `Ingest`, `Profile`, `FrameTask`, `AskUser`, `Plan`, `ReviewPlan`, `PrepareAndSearch`, `Evaluate`, `ReviewResult`, `Persist` | Each `run` return type lists its legal next states (FR-017). `AskUser.question` is the only node field. |
 | `NODE_REGISTRY` | `NodeRegistry[WorkflowNode]` | Area D's registry built from the graph's node list. Encodes the pending node when the run pauses. |
-| `build_graph` | `build_graph() -> Graph` | Builds the graph with `GraphBuilder`: start edge to `Ingest`, other edges from return hints. |
+| `build_graph` | `build_graph() -> Graph` | Builds the graph with `GraphBuilder`. The start edge goes to a decision: `Ingest` for a new run, `AskUser` for a resumed one. The other edges come from return hints. |
 | `render_graph` | `render_graph() -> str` | Mermaid diagram of the real graph (used below). |
 | `run_workflow` | `async run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState` | Runs from `ingest` until the graph ends or pauses before `ask_user`. Updates `state` in place, saves a snapshot on pause (with the pending node) and once when the run ends, and returns it. |
 | `run_workflow_sync` | `run_workflow_sync(state: WorkflowState, deps: GraphDeps) -> WorkflowState` | `asyncio.run` wrapper for synchronous callers such as the harness. |
 | `pending_question` | `pending_question(store: RunStore, run_id: str) -> str \| None` | The question a paused run is waiting on, decoded from the latest snapshot's pending node. `None` if the run is not paused at `ask_user`. |
-| `resume_workflow` | | Not implemented. |
+| `resume_workflow` | `async resume_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState` | Continues a run paused at `ask_user`. `state` is the paused snapshot with the user's answer already in `state.config`. Decodes the pending node from `deps.store`, runs it, and carries on like `run_workflow`. Raises `ValueError` if the run has an outcome or its pending node isn't a single `AskUser`. |
+| `resume_workflow_sync` | `resume_workflow_sync(state: WorkflowState, deps: GraphDeps) -> WorkflowState` | `asyncio.run` wrapper for the harness. |
+| `ask_user_pending` | `ask_user_pending(question: str) -> list[dict[str, Any]]` | The pending list for an `AskUser` node with this question, encoded by `NODE_REGISTRY`. The harness uses it so a linear-runner pause saves the same pending node as a graph pause. |
 
 ## Inputs and outputs
-- Consumes: `WorkflowState` (with its `RunConfig`), `GraphDeps`.
+- Consumes: `WorkflowState` (with its `RunConfig`), `GraphDeps`. On resume, also the
+  pending node from `RunStore.load_pending`.
 - Reads from state: `config.max_iterations` (replan bound), `current_iteration`.
   The stages read everything else from `deps.run`.
 - Writes to state: `current_stage`, `state_history` (one entry per node entered),
@@ -64,7 +69,7 @@ All in `src/kaggle_ml_agent/agents/workflow_graph.py`.
 | `ingest` | `profile` | `ingest`: resolve dataset, manifest, `load_csv` | |
 | `profile` | `frame_task` | `profile`: C `profile_dataset`, `coerce_numeric_columns` | |
 | `frame_task` | `plan`, `ask_user` | `frame_task`: C `infer_task` | `NeedsInputError` from the stage goes to `ask_user`, with its message as the question |
-| `ask_user` | `frame_task` | nothing; the run pauses before it executes | resume with the user's answer (not implemented) |
+| `ask_user` | `ingest` | nothing; the run pauses before it executes, and the node runs only on resume | always goes back to `ingest` (see Resuming after ask_user) |
 | `plan` | `review_plan` | `plan`: A `profile_input_from`, `generate_plan` | |
 | `review_plan` | `prepare_and_search` (accept), `plan` (revise, bounded), end `REJECTED` | `review_plan`: A `review_plan` + `review_pre_execution` | the stricter of the two `Decision`s |
 | `prepare_and_search` | `evaluate` | `prepare_and_search`: C `split_data`, `build_preprocessor`, `search_and_fit` | |
@@ -76,21 +81,25 @@ A gate stage that returns no `Decision` is a wiring bug and raises `RuntimeError
 
 ### Diagram
 Output of `render_graph()`. The `decision` states are where a node has more than one
-legal next state; labels added by hand.
+legal next state. Labels were added by hand, and the decisions were renamed so the
+start decision is `decision_0`.
 
 ```mermaid
 stateDiagram-v2
+  state decision_0 <<choice>>
   state decision <<choice>>
   state decision_2 <<choice>>
   state decision_3 <<choice>>
 
-  [*] --> ingest
+  [*] --> decision_0
+  decision_0 --> ingest: new run
+  decision_0 --> ask_user: resumed run
+  ask_user --> ingest
   ingest --> profile
   profile --> frame_task
   frame_task --> decision
   decision --> ask_user: needs input
   decision --> plan: target and task known
-  ask_user --> frame_task
   plan --> review_plan
   review_plan --> decision_2
   decision_2 --> prepare_and_search: accept
@@ -123,6 +132,36 @@ node encoded by `NODE_REGISTRY` as pending, and returns with `outcome = None`.
 `AskUser.run` does not execute in that call. The harness reads the question back with
 `pending_question` and reports the run as `needs_input`.
 
+The linear runner has no graph, so when its `frame_task` stage asks, the harness saves
+the same pending node itself (`ask_user_pending`). A run paused by either runner can be
+resumed by either runner.
+
+### Resuming after ask_user
+Only a run paused at `ask_user` can be resumed. Resuming after a crash is out of scope.
+
+1. The harness loads the paused snapshot and checks that `pending_question` finds a
+   question there.
+2. The answer goes in `state.config`: the user reruns the same command with `--target`
+   or `--task`, and the harness copies those two fields over the saved config. Every
+   other flag must match the paused run. `frame_task` reads `config.target` and
+   `config.task` like on any run, so it does not ask again. `agents/models.py` is
+   unchanged: the answer is the same kind of user input as the flag.
+3. `resume_workflow` decodes the pending `AskUser` with `NODE_REGISTRY` and starts the
+   graph at it. `AskUser.run` records the `frame_task -> ask_user` transition and goes
+   to `ingest`.
+4. The run then continues like a new one. It can end, or pause again if the answer
+   doesn't settle the question, for example a target that also needs `--task`.
+
+`ask_user` goes back to `ingest`, not to `frame_task`, for two reasons. The target
+decides which rows are held out for the final test before `profile` reads any data
+(ADR 0006), so `profile` has to run again with the answer. And the DataFrame isn't in
+the snapshot, so a new process has to load it again anyway. The paused run's
+`state_history` is kept, so a resumed run's history is
+`ingest, profile, frame_task, ask_user, ingest, profile, frame_task, plan, ...`.
+
+This does not use `GraphRun.override_next` or `GraphTaskRequest` (spike 0001). Starting
+`graph.iter` with the decoded node as its input is public API.
+
 ## Failure modes
 | What | Detected by | Caller sees |
 | -- | -- | -- |
@@ -132,7 +171,9 @@ node encoded by `NODE_REGISTRY` as pending, and returns with `outcome = None`.
 | Final answer gate does not accept | `persist` | `outcome = REJECTED` |
 | No target, or ambiguous task | `frame_task` stage raises `NeedsInputError` | `outcome = None`, `current_stage = "ask_user"`, question in the pending node |
 | A stage raises `StageError` or anything else | not caught by the graph | exception propagates; the harness records `FAILED` with the failure class (FR-023) and saves the snapshot |
-| `ingest` needs input (choose a file in a Kaggle dataset) | `ingest` stage raises `NeedsInputError` | propagates; the harness reports `needs_input`, but no pending node is saved |
+| `ingest` needs input (choose a file in a Kaggle dataset) | `ingest` stage raises `NeedsInputError` | propagates; the harness reports `needs_input`, but no pending node is saved, so the run can't be resumed (the answer is a new `--dataset`) |
+| `resume_workflow` on a run that isn't paused at `ask_user` | outcome set, or pending node is not one `AskUser` | `ValueError`; nothing runs |
+| The answer doesn't settle the question | `frame_task` raises `NeedsInputError` again | pauses at `ask_user` again with the new question |
 
 ## Configuration
 - `RunConfig.max_iterations` (default 3, 1 to 10): replan budget.
@@ -154,27 +195,31 @@ node encoded by `NODE_REGISTRY` as pending, and returns with `outcome = None`.
 - a final answer gate reject ends `REJECTED` at `persist`;
 - a gate stage that returns no decision raises;
 - every `REJECTED` path saves a final snapshot with that outcome;
-- the rendered diagram contains every node.
+- resuming with the answer records `frame_task -> ask_user`, runs from `ingest`, ends
+  `COMPLETED`, and clears the pending node;
+- resuming without a usable answer pauses at `ask_user` again;
+- `resume_workflow` refuses a run that is not paused;
+- the rendered diagram contains every node and the `ask_user --> ingest` edge.
 
 `tests/unit/test_workflow_harness.py` runs the real stages: on `cars_small.csv`,
 `--runner graph` and `--runner linear` give the same status, stages, results and final
 answer.
+It also pauses and resumes real runs on both runners: the pause saves the question as
+the pending node, `--target` resumes it to `completed` with the same results as a fresh
+run, both runners give the same resumed stages, and a run whose answer doesn't settle
+the question pauses again.
 
 ## Known limitations
-- Resume after `ask_user` is not implemented. It will rely on `GraphRun.override_next`
-  and `GraphTaskRequest`, which are not top-level pydantic-graph exports and may change
-  on upgrade (see spike 0001).
-- Resume needs a decision on where the user's answer lives. The `frame_task` stage reads
-  `config.target`, but `RunConfig` holds immutable user inputs; an answer stored anywhere
-  else would make `frame_task` ask again on every resume.
+- Only a pause at `ask_user` resumes. A crash mid-run, or a pause in `ingest`, can't be
+  resumed.
+- A resume repeats `ingest` and `profile`. That is required for the target to decide the
+  split (ADR 0006), but it does mean the dataset is read twice.
 - `build_graph` is annotated as bare `Graph`: mypy rejects `Graph[...]` type arguments
   with the installed pydantic-graph, so the run's types are not checked end to end.
 - Stages are synchronous and run inside `async` node methods, so a long fit blocks the
   event loop. Fine for one run per process.
-- The DataFrame, split and fitted models live in `RunContext`, not in the snapshot, so a
-  resumed run has to run `ingest` and `profile` again.
-- Snapshots are saved only on pause and at the end, not after each stage, so crash
-  resume (FR-019) is not possible yet.
+- Snapshots are saved only on pause and at the end, not after each stage, so resuming
+  after a crash (FR-019) is not possible yet.
 
 ## Changelog
 - 2026-11-26: final outcome revise is terminal; only pre-evaluation plan review can
@@ -185,3 +230,4 @@ answer.
 - 2026-11-02: final snapshot on every terminal outcome; transition events use the stage entered; removed spike diagram
 - 2026-11-17: `GraphDeps.run` added so nodes can call the harness's stage functions (Area E, #46 prep)
 - 2026-11-21: nodes call their harness stages and route on the real gates; `GraphDeps.stages` replaces `plan_gate` / `result_gate`; the pause saves the `AskUser` node as pending; `pending_question` added (#46)
+- 2026-12-08: resume after `ask_user`: `resume_workflow`, `ask_user_pending`, a start decision so the graph can begin at `ask_user`, and `ask_user` now goes to `ingest` instead of `frame_task`

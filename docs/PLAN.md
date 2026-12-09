@@ -101,10 +101,11 @@ Goal: pure-Python pipeline works end to end with no graph and no LLM.
 ### Sprint 2: Orchestrator (Oct 19 to Nov 1)
 Goal: graph runs the full offline pipeline and writes JSONL + snapshot.
 **Milestone: car dataset cleaned and modeled with no manual steps (proposal Phase 2).**
-- [x] B: all 9 nodes live, bounded retries, ask_user pause (#46, #67); resume is Future work
+- [x] B: all 9 nodes live, bounded retries, ask_user pause (#46, #67), and resume after
+  ask_user; crash resume is Future work
 - [ ] D: snapshot save/load, resume from checkpoint (FR-019)
-  (snapshots #17, node registry #36 and the fingerprint cache #71 are merged; resume
-  itself is Future work)
+  (snapshots #17, node registry #36 and the fingerprint cache #71 are merged; a run
+  paused at ask_user resumes, crash resume is Future work)
 - [x] C: feature importances and FR-015 diagnostics (#58)
 - [ ] C: min(precision, recall) @15% custom metric (deferred, #57: the sponsor never
   defined it)
@@ -138,8 +139,10 @@ comparison in #73 measures plan quality instead.)
 
 Where the project stops at the end of Fall 2026, with the issue or PR that has the detail.
 
-- **Resume a paused or crashed run (FR-019).** Snapshots, the node registry and the
-  fingerprint cache exist; the graph's `resume_workflow` and the harness wiring don't.
+- **Resume a crashed run (FR-019).** A run paused at ask_user resumes with the answer
+  (`resume_workflow`, see `docs/components/state-machine.md`). After a crash there is
+  nothing to resume from: snapshots are saved only on pause and at the end, and the
+  fingerprint cache isn't called yet.
   Use the git commit or a digest of `src/` as the cache's `code_version` (#71 review).
 - **Wire `diagnose` and `feature_importances` into the outcome gate and report** (#58).
   After ADR 0006 only the CV winner is scored on test, so compare candidates on

@@ -113,6 +113,14 @@ def test_main_exit_code_when_target_missing(cars_csv, tmp_path, capsys):
     assert "--target" in capsys.readouterr().out
 
 
+def test_main_resumes_a_paused_run_with_the_answer(cars_csv, tmp_path, capsys):
+    args = ["--dataset", str(cars_csv), "--state-file", str(tmp_path / "ask" / SNAPSHOT_FILE)]
+    assert main(args) == 3
+    assert f"--state-file {tmp_path / 'ask' / SNAPSHOT_FILE}" in capsys.readouterr().out
+    assert main([*args, "--target", "price"]) == 0
+    assert "completed" in capsys.readouterr().out
+
+
 def test_main_refuses_to_reuse_a_run(cars_csv, tmp_path, capsys):
     args = ["--dataset", str(cars_csv), "--target", "price"]
     args += ["--state-file", str(tmp_path / "r1" / SNAPSHOT_FILE)]

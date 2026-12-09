@@ -1,4 +1,4 @@
-"""Tests for the linear runner in agents/workflow_harness.py (Area E)."""
+"""Tests for agents/workflow_harness.py (Area E): both runners and resume."""
 
 import hashlib
 import json
@@ -684,6 +684,120 @@ def test_graph_and_linear_runners_agree(cars_csv, tmp_path):
 
     for key in ("status", "stages", "results", "final_answer"):
         assert graph.get(key) == linear.get(key), key
+
+
+# ---------- resume after ask_user ----------
+
+
+def _pending(result):
+    snapshot = json.loads((result.run_dir / "scratchpad.json").read_text(encoding="utf-8"))
+    return snapshot["pending"]
+
+
+@pytest.mark.parametrize("runner", ["linear", "graph"])
+def test_pause_saves_the_question_as_pending(cars_csv, tmp_path, runner):
+    result = harness.run(RunConfig(dataset=str(cars_csv)), tmp_path / "runs", "p", runner=runner)
+
+    assert _pending(result) == [
+        {"node": "ask_user", "fields": {"question": result.summary["message"]}}
+    ]
+
+
+@pytest.mark.parametrize("runner", ["linear", "graph"])
+def test_resume_with_the_target_completes(cars_csv, tmp_path, runner):
+    root = tmp_path / "runs"
+    paused = harness.run(RunConfig(dataset=str(cars_csv)), root, "p", runner=runner)
+
+    result = harness.run(RunConfig(dataset=str(cars_csv), target="price"), root, "p", runner=runner)
+
+    assert result.status == "completed"
+    assert result.summary["stages"] == ["ingest", "profile", "frame_task", "ask_user", *STAGES]
+    assert result.summary["answer"] == {
+        "question": paused.summary["message"],
+        "target": "price",
+        "task": None,
+    }
+    assert _pending(result) == []
+    store = JsonlRunStore(root)
+    events = list(store.read("p"))
+    assert [e.seq for e in events] == list(range(len(events)))
+    assert any(e.event.kind == "decision" and e.event.payload["target"] == "price" for e in events)
+
+
+def test_resumed_runners_agree(cars_csv, tmp_path):
+    root = tmp_path / "runs"
+    summaries = {}
+    for runner in ("linear", "graph"):
+        harness.run(RunConfig(dataset=str(cars_csv)), root, runner, runner=runner)
+        config = RunConfig(dataset=str(cars_csv), target="price")
+        summaries[runner] = harness.run(config, root, runner, runner=runner).summary
+
+    for key in ("status", "stages", "results", "final_answer", "answer"):
+        assert summaries["graph"].get(key) == summaries["linear"].get(key), key
+
+
+def test_resumed_run_matches_a_fresh_run(cars_csv, tmp_path):
+    root = tmp_path / "runs"
+    fresh = harness.run(RunConfig(dataset=str(cars_csv), target="price"), root, "fresh")
+    harness.run(RunConfig(dataset=str(cars_csv)), root, "p")
+    resumed = harness.run(RunConfig(dataset=str(cars_csv), target="price"), root, "p")
+
+    for key in ("results", "selection", "final_answer", "framing"):
+        assert resumed.summary[key] == fresh.summary[key], key
+
+
+def test_resume_with_the_task_answers_an_ambiguous_target(tmp_path):
+    df = pd.DataFrame({"x": [i * 0.7 % 5 for i in range(30)], "rating": [1, 2, 3, 4, 5] * 6})
+    path = _csv(tmp_path, df)
+    assert _run(tmp_path, path, "a", target="rating").status == "needs_input"
+
+    result = _run(tmp_path, path, "a", target="rating", task=TaskType.REGRESSION)
+
+    # x is noise, so the outcome gate rejects the model; the point is that it got there.
+    assert result.status != "needs_input"
+    assert result.summary["framing"]["task_type"] == "regression"
+    assert result.summary["answer"]["task"] == "regression"
+
+
+def test_resume_without_an_answer_is_refused_and_stays_paused(cars_csv, tmp_path):
+    paused = _run(tmp_path, cars_csv, "p")
+
+    with pytest.raises(harness.StageError, match="waiting for an answer: Which column"):
+        _run(tmp_path, cars_csv, "p")
+    assert _run(tmp_path, cars_csv, "p", target="price").status == "completed"
+    assert paused.status == "needs_input"
+
+
+def test_resume_that_changes_other_flags_is_refused(cars_csv, tmp_path):
+    _run(tmp_path, cars_csv, "p")
+
+    with pytest.raises(harness.StageError, match="Different: --max-iterations, --seed"):
+        _run(tmp_path, cars_csv, "p", target="price", seed=7, max_iterations=2)
+
+
+def test_an_answer_that_does_not_settle_it_pauses_again(tmp_path):
+    df = pd.DataFrame({"x": [i * 0.7 % 5 for i in range(30)], "rating": [1, 2, 3, 4, 5] * 6})
+    path = _csv(tmp_path, df)
+    _run(tmp_path, path, "a")
+
+    again = _run(tmp_path, path, "a", target="rating")
+
+    assert again.status == "needs_input"
+    assert "--task" in again.summary["message"]
+    assert _pending(again)[0]["fields"]["question"] == again.summary["message"]
+
+
+def test_a_dataset_question_is_not_resumable(cars_csv, tmp_path):
+    cars = pd.read_csv(cars_csv)
+    downloader = _kaggle({"train.csv": cars, "test.csv": cars})
+    config = RunConfig(dataset="owner/cars", target="price")
+    first = harness.run(config, tmp_path / "runs", "k", downloader=downloader)
+
+    assert first.status == "needs_input"
+    assert _pending(first) == []
+    assert "resume_state_file" not in first.summary
+    with pytest.raises(harness.StageError, match="isn't waiting for an answer"):
+        harness.run(config, tmp_path / "runs", "k", downloader=downloader)
 
 
 def test_text_target_that_partly_fails_to_parse_still_runs(tmp_path):

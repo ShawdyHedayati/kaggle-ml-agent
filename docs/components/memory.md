@@ -282,15 +282,17 @@ Fingerprint cache:
 ## Known limitations
 - No redaction: the store writes whatever payload it is given. Keeping secrets out of
   events (NFR-006) is the caller's job.
-- The fingerprint cache is not called yet. The harness doesn't resume runs, so nothing
-  saves or looks up a `CachedSearch`. Wiring it in belongs to the harness (Area E).
+- The fingerprint cache is not called yet. The harness only resumes runs paused at
+  `ask_user`, before any search, so nothing saves or looks up a `CachedSearch`. Wiring
+  it in belongs to the harness (Area E) once crash resume exists.
 - The cache trusts what the caller puts in the fingerprint. If the search inputs leave
   out something the search depends on, a change to it won't cause a miss.
   `code_version` is a plain string: this package doesn't read git.
 - Only the search results are cached, not fitted models, so a hit still refits each
   model once with its `best_params`.
-- Resume is not wired up yet: the registry can save and rebuild pending nodes, but the
-  graph does not call it until Area B's `resume_workflow` exists.
+- Resume uses the registry only for a run paused at `ask_user`: `resume_workflow`
+  decodes the saved `AskUser` node and starts the graph there. Nothing saves a pending
+  node mid-run, so a crashed run can't be resumed.
 - Node fields must be JSON values. A tuple comes back as a list, and nested dataclasses
   or other objects are rejected by `encode`.
 - A saved node is rebuilt from its fields alone. Anything a node holds outside its init
@@ -321,3 +323,5 @@ Fingerprint cache:
   and `compaction.json` (#63)
 - 2026-12-04: implemented the fingerprint cache: `SearchFingerprint`, `CachedSearch`,
   `lookup`, and `search_cache.json` (#70)
+- 2026-12-08: known limitations updated: the graph's `resume_workflow` now decodes the
+  `ask_user` pending node; the fingerprint cache is still unused

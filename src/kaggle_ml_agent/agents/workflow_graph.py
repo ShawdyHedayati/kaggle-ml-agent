@@ -2,7 +2,7 @@
 
 Owner: Area B (Isak).
 Requirements: FR-017 (explicit nodes), FR-018 (transition events), FR-6.2 (ask_user),
-FR-019 (pending node saved for resume), NFR-003 (route on typed decisions),
+FR-019 (resume a run paused at ask_user), NFR-003 (route on typed decisions),
 NFR-007 (bounded retries).
 
 Each node records its transition, calls the harness stage with its name
@@ -10,6 +10,10 @@ Each node records its transition, calls the harness stage with its name
 ``Decision``; the node routes on that alone, never on model text (NFR-003). Each
 node's ``run`` return type is its list of legal next states (FR-017), and
 pydantic-graph builds the edges from those hints.
+
+A run that pauses at ``ask_user`` saves that node as pending. ``resume_workflow``
+starts the graph again from the saved node, once the caller has put the user's answer
+in ``state.config``. Resuming after a crash is not supported.
 
 Rules:
     * Nodes hold no ML logic. The work happens in the stage functions, which call
@@ -23,7 +27,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cache
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from pydantic_graph import BaseNode, End, EndMarker, Graph, GraphBuilder, GraphRunContext
 
@@ -185,8 +189,8 @@ class AskUser(WorkflowNode):
     """Clarification point (FR-6.2).
 
     ``run_workflow`` pauses before this node runs and saves it as the pending node,
-    question included. ``run`` only executes once a run is resumed with an answer,
-    which is not implemented yet.
+    question included. ``run`` only executes in ``resume_workflow``, after the caller
+    has put the user's answer in ``state.config``.
 
     Attributes:
         question: What to ask the user.
@@ -195,10 +199,15 @@ class AskUser(WorkflowNode):
     name: ClassVar[str] = "ask_user"
     question: str = ""
 
-    async def run(self: AskUser, ctx: Ctx) -> FrameTask:
-        """Go back to ``frame_task`` to re-check the answer."""
+    async def run(self: AskUser, ctx: Ctx) -> Ingest:
+        """Go back to ``ingest``, so the answer is used from the first stage on.
+
+        Not to ``frame_task``: the target decides which rows are held out for the
+        final test before ``profile`` reads any data (ADR 0006), and the DataFrame is
+        not in the snapshot, so ``ingest`` and ``profile`` have to run again anyway.
+        """
         self.enter(ctx)
-        return FrameTask()
+        return Ingest()
 
 
 @dataclass
@@ -306,15 +315,19 @@ def build_graph() -> Graph:
     """Build the workflow graph. Edges come from each node's ``run`` return type.
 
     Returns:
-        A graph that starts at ``ingest`` and returns the final WorkflowState.
+        A graph that returns the final WorkflowState. It starts at ``ingest`` for a
+        new run, or at ``ask_user`` for a resumed one.
     """
     g = GraphBuilder(
         state_type=WorkflowState,
         deps_type=GraphDeps,
-        input_type=Ingest,
+        # Ingest or AskUser; the start decision routes on which. A union here, even in
+        # pydantic-graph's TypeExpression, is rejected by mypy.
+        input_type=WorkflowNode,
         output_type=WorkflowState,
     )
-    g.add(g.edge_from(g.start_node).to(Ingest), *(g.node(node) for node in _NODES))
+    start = g.decision().branch(g.match_node(Ingest)).branch(g.match_node(AskUser))
+    g.add(g.edge_from(g.start_node).to(start), *(g.node(node) for node in _NODES))
     return g.build()
 
 
@@ -340,15 +353,51 @@ async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
     Returns:
         The same state. ``outcome`` is set if the run ended, ``None`` if it paused.
     """
+    return await _drive(state, deps, Ingest())
+
+
+async def resume_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
+    """Continue a run that paused at ``ask_user``, from the saved pending node.
+
+    The caller loads ``state`` from the run's snapshot and puts the user's answer in
+    ``state.config`` (``target`` or ``task``) first. The graph then runs ``ask_user``,
+    which goes back to ``ingest``, and carries on like ``run_workflow``: it can end,
+    or pause at ``ask_user`` again if the answer did not settle the question.
+
+    Args:
+        state: The paused run's state, with the answer applied, the same object as
+            ``deps.run.state``. Updated in place.
+        deps: Services for the nodes. ``deps.store`` must hold the paused snapshot.
+
+    Returns:
+        The same state. ``outcome`` is set if the run ended, ``None`` if it paused.
+
+    Raises:
+        ValueError: If the run's latest snapshot is not paused at ``ask_user``.
+    """
+    pending = NODE_REGISTRY.decode_pending(deps.store.load_pending(state.run_id))
+    paused = pending[0] if len(pending) == 1 else None
+    if state.outcome is not None or not isinstance(paused, AskUser):
+        raise ValueError(f"Run {state.run_id!r} is not paused at ask_user, so it can't resume.")
+    return await _drive(state, deps, paused)
+
+
+async def _drive(state: WorkflowState, deps: GraphDeps, first: Ingest | AskUser) -> WorkflowState:
+    """Run the graph from ``first`` until it ends or reaches ``ask_user`` again."""
     graph = build_graph()
-    async with graph.iter(state=state, deps=deps, inputs=Ingest()) as run:
+    async with graph.iter(state=state, deps=deps, inputs=first) as run:
         async for step in run:
             # The end marker carries the final state, which is the same object as `state`.
             if isinstance(step, EndMarker):
                 continue
             # Each step is the set of nodes about to run. Stop before AskUser runs, so its
             # question is saved on disk instead of lost when this function returns.
-            paused = [task.inputs for task in step if isinstance(task.inputs, AskUser)]
+            # The first step of a resumed run is the saved AskUser itself: run that one.
+            paused = [
+                task.inputs
+                for task in step
+                if isinstance(task.inputs, AskUser) and task.inputs is not first
+            ]
             if paused:
                 state.current_stage = AskUser.name
                 deps.store.save_snapshot(state, pending=NODE_REGISTRY.encode_pending(paused))
@@ -360,6 +409,27 @@ async def run_workflow(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
 def run_workflow_sync(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
     """Run ``run_workflow`` from synchronous code such as the CLI harness."""
     return asyncio.run(run_workflow(state, deps))
+
+
+def resume_workflow_sync(state: WorkflowState, deps: GraphDeps) -> WorkflowState:
+    """Run ``resume_workflow`` from synchronous code such as the CLI harness."""
+    return asyncio.run(resume_workflow(state, deps))
+
+
+def ask_user_pending(question: str) -> list[dict[str, Any]]:
+    """Encode an ``AskUser`` node the way a graph pause saves it.
+
+    The linear runner has no graph to pause, so the harness uses this to save the
+    same pending node when ``frame_task`` asks a question. Either runner can then
+    resume the run.
+
+    Args:
+        question: What the run is asking.
+
+    Returns:
+        The pending list to pass to ``RunStore.save_snapshot``.
+    """
+    return NODE_REGISTRY.encode_pending([AskUser(question=question)])
 
 
 def pending_question(store: RunStore, run_id: str) -> str | None:
