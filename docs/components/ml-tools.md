@@ -453,3 +453,5 @@ All offline, using `tests/fixtures/cars_small.csv` or small in-memory frames.
 - 2026-11-23: `feature_importances` reads through the log1p `TransformedTargetRegressor`
   wrapper; RandomForest overfitting note in Known limitations (PR #58 review)
 - 2026-12-07: status updated for the docs freeze
+- 2026-12-08: with a fixed split, rows whose target turns missing after numeric coercion
+  (unparseable `$` text) are dropped from both sides instead of reaching the fit as NaN
