@@ -10,6 +10,7 @@ from kaggle_ml_agent.agents.workflow_graph import (
     GraphDeps,
     pending_question,
     render_graph,
+    resume_workflow_sync,
     run_workflow_sync,
 )
 from kaggle_ml_agent.agents.workflow_harness import NeedsInputError, RunContext
@@ -77,6 +78,20 @@ def start(target: str | None = "price", max_iterations: int = 3, **stages):
     }
     deps = GraphDeps(store=store, run=run, stages=fakes | stages)
     return run_workflow_sync(state, deps), store
+
+
+def resume(state, store, **answer):
+    """Resume a paused run the way the harness does: answer in the config, fresh context."""
+    state.config = state.config.model_copy(update=answer)
+    run = RunContext(store=store, state=state, run_dir=Path("unused"), cache=Path("unused"))
+    fakes = {name: (lambda run: None) for name in NODE_ORDER}
+    fakes |= {
+        "frame_task": fake_frame_task,
+        "review_plan": scripted(Decision.ACCEPT),
+        "review_result": scripted(Decision.ACCEPT),
+        "persist": scripted(Decision.ACCEPT),
+    }
+    return resume_workflow_sync(state, GraphDeps(store=store, run=run, stages=fakes))
 
 
 def test_happy_path_visits_every_stage_in_order():
@@ -196,7 +211,47 @@ def test_gate_without_a_decision_is_a_wiring_error():
         start(review_plan=lambda run: None)
 
 
+def test_resume_with_the_answer_runs_from_ingest_and_completes():
+    paused, store = start(target=None)
+
+    state = resume(paused, store, target="price")
+
+    assert state.outcome is RunOutcome.COMPLETED
+    first = ["ingest", "profile", "frame_task"]
+    assert store.stages() == [*first, "ask_user", *NODE_ORDER]
+    assert store.pending[-1] == []
+    assert pending_question(store, state.run_id) is None
+
+
+def test_resume_transition_comes_from_the_paused_stage():
+    paused, store = start(target=None)
+
+    resume(paused, store, target="price")
+
+    ask = next(e for e in store.events if e.kind == "transition" and e.payload["to"] == "ask_user")
+    assert ask.payload["from"] == "frame_task"
+
+
+def test_resume_without_a_usable_answer_pauses_again():
+    paused, store = start(target=None)
+
+    state = resume(paused, store)
+
+    assert state.outcome is None
+    assert state.current_stage == "ask_user"
+    assert pending_question(store, state.run_id) == "Which column is the target?"
+    assert store.stages().count("frame_task") == 2
+
+
+def test_resume_refuses_a_run_that_is_not_paused():
+    state, store = start()
+
+    with pytest.raises(ValueError, match="not paused at ask_user"):
+        resume(state, store, target="price")
+
+
 def test_render_shows_every_node():
     diagram = render_graph()
     for name in (*NODE_ORDER, "ask_user"):
         assert name in diagram
+    assert "ask_user --> ingest" in diagram

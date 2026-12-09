@@ -110,9 +110,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_state_file,
         default=None,
         help=(
-            f"Where to start a new run: <root>/<run_id>/{SNAPSHOT_FILE}. Resume isn't "
-            f"supported yet, so an existing run is refused. Omit to start a new run under "
-            f"{DEFAULT_ROOT}/."
+            f"Where the run lives: <root>/<run_id>/{SNAPSHOT_FILE}. A new folder starts a "
+            f"run. A run that stopped to ask for --target or --task resumes when you rerun "
+            f"the same command with the answer; any other existing run is refused. Omit to "
+            f"start a new run under {DEFAULT_ROOT}/."
         ),
     )
     parser.add_argument(
@@ -126,7 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # User overrides (FR-022)
     parser.add_argument(
-        "--target", help="Target column. If missing, the run stops and asks for it (exit 3)."
+        "--target",
+        help="Target column. If missing, the run stops and asks for it (exit 3); rerun "
+        "with --target and the same --state-file to resume.",
     )
     parser.add_argument("--task", choices=("regression", "classification"), help="Force task.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (NFR-004).")
@@ -190,5 +193,7 @@ def _console_summary(result: workflow_harness.RunResult) -> str:
         lines.append(f"  {final['text']}")
     if message := s.get("message"):
         lines.append(f"  {message}")
+    if resume := s.get("resume_state_file"):
+        lines.append(f"  to resume, rerun with the answer and --state-file {resume}")
     lines.append(f"  artifacts: {result.run_dir}")
     return "\n".join(lines)

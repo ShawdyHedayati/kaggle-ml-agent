@@ -15,6 +15,12 @@ Each stage in the graph's `NODE_ORDER` is a public function here that takes a
 
 Either way the CLI, the events and the artifacts are the same.
 
+A run that stopped to ask for the target or task (`needs_input` from `frame_task`)
+can be resumed: run the same command again with the same `--state-file` and the
+answer (`--target` or `--task`). `run` reopens the run, puts the answer in its
+config, and continues it from `ask_user` on either runner. A run that finished,
+failed, or stopped anywhere else is still refused.
+
 Every stage appends events to the run's JSONL log through the `RunStore`, and the run
 folder ends up with:
 
@@ -222,7 +228,10 @@ class RunContext:
         Args:
             stage: The stage's name from `NODE_ORDER`.
         """
-        previous = self.state.current_stage if self.state.state_history else None
+        # The last stage entered, not current_stage: a resumed run's snapshot says
+        # ask_user there before ask_user has been entered.
+        history = self.state.state_history
+        previous = history[-1]["stage"] if history else None
         self.state.current_stage = stage
         self.emit("transition", {"from": previous, "to": stage})
         self.state.state_history.append({"stage": stage, "iteration": self.state.current_iteration})
@@ -990,7 +999,10 @@ STAGES: tuple[tuple[str, Stage], ...] = (
 )
 
 
-def _run_linear(ctx: RunContext) -> RunOutcome:
+def _run_linear(ctx: RunContext, resumed: bool = False) -> RunOutcome:
+    if resumed:
+        # The same move the graph's AskUser node makes before going back to ingest.
+        ctx.enter("ask_user")
     for name, stage in STAGES:
         ctx.enter(name)
         decision = stage(ctx)
@@ -1000,15 +1012,17 @@ def _run_linear(ctx: RunContext) -> RunOutcome:
     return RunOutcome.COMPLETED
 
 
-def _run_graph(ctx: RunContext) -> RunOutcome | None:
+def _run_graph(ctx: RunContext, resumed: bool = False) -> RunOutcome | None:
     # Imported here: the graph imports this module for the stage functions.
     from kaggle_ml_agent.agents.workflow_graph import (
         GraphDeps,
         pending_question,
+        resume_workflow_sync,
         run_workflow_sync,
     )
 
-    state = run_workflow_sync(ctx.state, GraphDeps(store=ctx.store, run=ctx))
+    drive = resume_workflow_sync if resumed else run_workflow_sync
+    state = drive(ctx.state, GraphDeps(store=ctx.store, run=ctx))
     # No outcome and a stop at ask_user means the graph paused for the user. Report the
     # question the paused node saved, so the CLI can show it and exit with needs_input.
     if state.outcome is None and state.current_stage == "ask_user":
@@ -1145,16 +1159,67 @@ def render_report(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _open_store(root: Path, run_id: str | None) -> tuple[JsonlRunStore, str]:
+# Flags that must be the same when a paused run is resumed. Only the answer,
+# --target or --task, may change.
+_FIXED_ON_RESUME = ("dataset", "provider", "max_iterations", "seed")
+
+
+@dataclass
+class _Paused:
+    """A run that stopped at ask_user, as its snapshot saved it."""
+
+    state: WorkflowState
+    question: str
+
+
+def _open_store(root: Path, run_id: str | None) -> tuple[JsonlRunStore, str, _Paused | None]:
+    """Create the run, or reopen it if it exists and is waiting for an answer.
+
+    Raises:
+        StageError: If the run exists and is not paused at ask_user.
+    """
+    from kaggle_ml_agent.agents.workflow_graph import pending_question
+
     store = JsonlRunStore(root)
-    if run_id is not None and run_id in store.list_runs():
+    if run_id is None or run_id not in store.list_runs():
+        return store, store.create_run(run_id), None
+    saved = store.load_snapshot(run_id)
+    question = pending_question(store, run_id)
+    if saved is None or saved.outcome is not None or question is None:
         store.close()
         raise StageError(
             "configuration",
-            f"Run {run_id!r} already exists under {root}. Resume isn't supported yet; "
-            "pick a new run folder or leave out --state-file.",
+            f"Run {run_id!r} already exists under {root} and isn't waiting for an answer, "
+            "so it can't be resumed. Pick a new run folder or leave out --state-file.",
         )
-    return store, store.create_run(run_id)
+    store.open_run(run_id)
+    return store, run_id, _Paused(saved, question)
+
+
+def _answered_config(paused: _Paused, given: RunConfig) -> RunConfig:
+    """The paused run's config with the user's answer (`--target`, `--task`) applied.
+
+    Raises:
+        StageError: If another flag differs from the paused run, or no answer was given.
+    """
+    saved = paused.state.config
+    changed = [name for name in _FIXED_ON_RESUME if getattr(given, name) != getattr(saved, name)]
+    if changed:
+        flags = ", ".join("--" + name.replace("_", "-") for name in changed)
+        raise StageError(
+            "configuration",
+            f"Resume with the same flags as the paused run; only --target and --task can "
+            f"change. Different: {flags}.",
+        )
+    answered = saved.model_copy(
+        update={"target": given.target or saved.target, "task": given.task or saved.task}
+    )
+    if answered == saved:
+        raise StageError(
+            "configuration",
+            f"The run is waiting for an answer: {paused.question} Rerun with the answer.",
+        )
+    return answered
 
 
 Runner = Literal["linear", "graph"]
@@ -1182,12 +1247,20 @@ def run(
         The run's id, folder, status and summary.
 
     Raises:
-        StageError: Only if the run can't even be created (for example the run
-            already exists). Anything after that ends up in the result as `failed`.
+        StageError: Only if the run can't even be started: it already exists and
+            isn't waiting for an answer, or a resume changes more than the answer.
+            Anything after that ends up in the result as `failed`.
     """
-    store, run_id = _open_store(root, run_id)
+    from kaggle_ml_agent.agents.workflow_graph import ask_user_pending
+
+    store, run_id, paused = _open_store(root, run_id)
     with store:
-        state = WorkflowState(run_id=run_id, config=config, current_stage="ingest")
+        if paused is None:
+            state = WorkflowState(run_id=run_id, config=config, current_stage="ingest")
+        else:
+            config = _answered_config(paused, config)
+            # The answer replaces the config, so frame_task finds it like any --target.
+            state = paused.state.model_copy(update={"config": config})
         ctx = RunContext(
             store=store,
             state=state,
@@ -1196,16 +1269,31 @@ def run(
             downloader=downloader,
         )
         ctx.summary.update(run_id=run_id, seed=config.seed, provider=config.provider, runner=runner)
+        if paused is not None:
+            answer = {"question": paused.question, "target": config.target}
+            answer["task"] = config.task.value if config.task else None
+            ctx.summary["answer"] = answer
+            ctx.emit("decision", {"source": "user", **answer})
+        # A run paused at ask_user saves that node as pending; anything else saves none.
+        pending: list[dict[str, Any]] = []
         # Stays failed unless a runner finishes or the run pauses for input.
         status = "failed"
         try:
-            outcome = _run_graph(ctx) if runner == "graph" else _run_linear(ctx)
+            drive = _run_graph if runner == "graph" else _run_linear
+            outcome = drive(ctx, paused is not None)
             state.outcome = outcome
             status = "completed" if outcome is RunOutcome.COMPLETED else "rejected"
         except NeedsInputError as exc:
             status = "needs_input"
             ctx.summary["message"] = str(exc)
             ctx.emit("warning", {"needs_input": str(exc)})
+            # Questions about the target or task can be answered by resuming the run.
+            # An ingest question (which file in a Kaggle dataset) needs a new --dataset,
+            # so it is a new run.
+            if state.current_stage in ("frame_task", "ask_user"):
+                state.current_stage = "ask_user"
+                pending = ask_user_pending(str(exc))
+                ctx.summary["resume_state_file"] = str(ctx.run_dir / SNAPSHOT_FILE)
         except StageError as exc:
             state.outcome = RunOutcome.FAILED
             ctx.summary.update(failure_class=exc.failure_class, message=str(exc))
@@ -1220,8 +1308,8 @@ def run(
             ctx.emit("warning", {"failure_class": "internal", "error": message})
         ctx.summary["status"] = status
         ctx.summary["stages"] = [h["stage"] for h in state.state_history]
-        # Keep the paused node the graph saved, so resume knows where to restart.
-        store.save_snapshot(state, store.load_pending(run_id))
+        # Same pending node from either runner, so either can resume the run.
+        store.save_snapshot(state, pending)
         # ADR 0008 order: the snapshot, summary and report are final first, then
         # evidence.json hashes them, then the log records evidence.json's own digest.
         ctx.summary["evidence_file"] = EVIDENCE_FILE

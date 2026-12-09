@@ -3,7 +3,9 @@
 - Owner: Area E (Shawdy)
 - Status: Implemented for this term. The CLI runs the whole pipeline from a local CSV or a
   Kaggle dataset through the linear runner (default) or the graph runner, offline or with
-  Gemini planning, and writes verifiable run evidence. Resume is not implemented.
+  Gemini planning, and writes verifiable run evidence. A run that stopped to ask for
+  `--target` or `--task` resumes when the same command is rerun with the answer.
+  Resuming after a crash is not implemented.
 - Requirements: proposal section 4 (mandatory flags), FR-002, FR-018, FR-019, FR-021, FR-022, FR-023,
   NFR-008, NFR-014
 
@@ -53,7 +55,7 @@ It does not:
 | `parse_state_file` | `(value: str) -> Path` | argparse `type` for `--state-file`. Rejects paths not shaped `<root>/<run_id>/scratchpad.json`. |
 | `run_location` | `(state_file: Path \| None) -> RunLocation` | Maps the flag to store root + run id. |
 | `RunLocation` | `NamedTuple(root: Path, run_id: str \| None)` | `run_id=None` means a new run. `.snapshot_path` gives the file path, or `None`. |
-| `workflow_harness.run` | `(config, root, run_id=None, downloader=kaggle_download, runner="linear") -> RunResult` | One run, end to end. Raises `StageError` only if the run can't be created. |
+| `workflow_harness.run` | `(config, root, run_id=None, downloader=kaggle_download, runner="linear") -> RunResult` | One run, end to end, or the rest of a paused one (see Resuming a paused run). Raises `StageError` only if the run can't be started: it exists and isn't waiting for an answer, or a resume changes more than the answer. |
 | `RunContext` | dataclass: `store`, `state`, `run_dir`, `cache`, `downloader`, `summary`, plus each stage's results (`df`, `profile`, `framing`, `plan`, `split`, `fitted`, `reports`, ...) | One run's working data. `enter(stage)`, `emit(kind, payload)`, `review(review)`. Holds things a JSON snapshot can't (DataFrames, fitted models). |
 | Stage functions | `ingest`, `profile`, `frame_task`, `plan`, `prepare_and_search`, `evaluate`: `(ctx: RunContext) -> None`. `review_plan`, `review_result`, `persist`: `(ctx) -> Decision` | Names match `NODE_ORDER`. A stage never calls `enter`; the runner (or graph node) does. A stage run before its inputs exist raises `RuntimeError`. |
 | `STAGES` | `tuple[tuple[str, Stage], ...]` | `NODE_ORDER` paired with each stage function. |
@@ -73,7 +75,8 @@ It does not:
   `review`, `metric`, `warning`, `artifact`), and the final `WorkflowState` is saved as
   the run's snapshot.
 - `RunLocation.root` is what the harness passes to `JsonlRunStore(root)`;
-  `RunLocation.run_id` is what it passes to `create_run` / `resume_workflow`.
+  `RunLocation.run_id` is what it passes to `create_run`, or to `open_run` when the run
+  is resumed.
 
 ## Behavior
 `--state-file` names a run, not a free-standing file. The store keeps each run in one
@@ -88,11 +91,41 @@ folder, so the flag must point at that run's snapshot:
 | -- | -- | -- | -- |
 | omitted | `artifacts` | `None` | `create_run()` (store picks the id), then runs |
 | `<root>/<id>/scratchpad.json`, run does not exist | `<root>` | `<id>` | `create_run(<id>)`, then runs |
-| `<root>/<id>/scratchpad.json`, run exists in store | `<root>` | `<id>` | Refuses (exit 4) until resume exists; planned: `resume_workflow(<id>)` |
+| `<root>/<id>/scratchpad.json`, run exists and is paused at `ask_user` | `<root>` | `<id>` | `open_run(<id>)`, applies the answer, resumes (below) |
+| `<root>/<id>/scratchpad.json`, run exists, anything else | `<root>` | `<id>` | Refuses (exit 4), nothing overwritten |
 
-"Run exists" means the store has its event log, not that the snapshot exists: a run can
-crash after its first events but before its first snapshot, and it should still resume
-under the same id rather than be recreated.
+"Run exists" means the store has its event log, not that the snapshot exists. A run
+that crashed after its first events but before its first snapshot is refused rather
+than recreated under the same id.
+
+### Resuming a paused run
+When `frame_task` can't go on without `--target` or `--task`, the run ends with
+`needs_input` (exit 3). The snapshot keeps an `ask_user` pending node with the question,
+from either runner, and the console prints the `--state-file` to resume with. Rerun the
+same command with that `--state-file` and the answer:
+
+```
+uv run agent_cli.py --dataset tests/fixtures/cars_small.csv --state-file artifacts/demo/scratchpad.json
+uv run agent_cli.py --dataset tests/fixtures/cars_small.csv --state-file artifacts/demo/scratchpad.json --target price
+```
+
+`run` then:
+1. checks that the run is paused at `ask_user` (`pending_question` finds a question and
+   the snapshot has no outcome);
+2. checks that `--dataset`, `--provider`, `--max-iterations` and `--seed` match the
+   paused run and that `--target` or `--task` changes something;
+3. copies `--target` and `--task` into the saved config, records the answer as a
+   `decision` event and as `answer` in `summary.json`;
+4. resumes on the `--runner` given: the graph through `resume_workflow`, the linear
+   runner by entering `ask_user` and running `STAGES` again from `ingest`.
+
+The log continues with the next sequence numbers. The snapshot, `summary.json`,
+`report.md`, `manifest.json` and `evidence.json` are rewritten for the resumed run.
+`stages` includes the first attempt:
+`ingest, profile, frame_task, ask_user, ingest, profile, ...`. If the answer still
+doesn't settle it, for example a target that also needs `--task`, the run pauses again
+and can be resumed again. A pause in `ingest` (which CSV in a Kaggle dataset) saves no
+pending node, because the answer is a different `--dataset`, so that is a new run.
 
 The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
 `JsonlRunStore`. The CLI never writes a bare `WorkflowState` anywhere.
@@ -107,7 +140,7 @@ The snapshot format (`{"run_id", "last_seq", "state", "pending"}`) is owned by
    parse, plus profiling's recommendations (for example a log target).
 3. `frame_task`: `infer_task`. No `--target`, or an ambiguous target with no `--task`,
    stops the run with `needs_input` and says which flag to pass. A headless run can't
-   ask, so the flag is the answer (FR-6.2).
+   ask, so the flag is the answer (FR-6.2), given by resuming the run (see above).
 4. `plan`: Area A's deterministic planner (`--provider none`) or live Gemini planner
    (`--provider gemini`). A successful Gemini call records `planner_model` in
    `summary.json`.
@@ -237,14 +270,16 @@ values into run output.
 | `--state-file` not named `scratchpad.json` | `parse_state_file` | Usage error, exit code 2, with an example path |
 | `--state-file` with no run folder (`scratchpad.json`, `./scratchpad.json`, `x/../scratchpad.json`) | `parse_state_file` | Usage error, exit code 2 |
 | Missing `--dataset` | argparse | Usage error, exit code 2 |
-| `--state-file` names a run that already exists | harness | `error: ... already exists`, exit code 4, nothing overwritten |
+| `--state-file` names a run that exists and isn't paused at `ask_user` | harness | `error: ... already exists ... can't be resumed`, exit code 4, nothing overwritten |
+| Resume with no answer (no new `--target` or `--task`) | harness | `error: The run is waiting for an answer: <question>`, exit code 4, run stays paused |
+| Resume with a different `--dataset`, `--provider`, `--max-iterations` or `--seed` | harness | `error: ... Different: <flags>`, exit code 4, run stays paused |
 | Anything else during the run | harness | Status and `failure_class` in the summary, exit code from the table above |
 
 ## Configuration
 | Flag | Default | Notes |
 | -- | -- | -- |
 | `--dataset` | required | Local CSV, Kaggle ref, or Kaggle dataset URL (see above) |
-| `--state-file` | omitted (new run under `artifacts/`) | `<root>/<run_id>/scratchpad.json` |
+| `--state-file` | omitted (new run under `artifacts/`) | `<root>/<run_id>/scratchpad.json`; an existing run there is resumed if it is paused at `ask_user` |
 | `--provider` | `none` | `none` runs offline; `gemini` uses the hosted Gemini API. |
 | `--max-iterations` | `3` | Self-critique loop cap (the linear runner doesn't loop yet) |
 | `--target` | none | FR-022 override |
@@ -263,8 +298,9 @@ See the [Gemini quickstart](../../README.md#run-with-gemini) for an example.
 - the mandatory flags parse and `--dataset` is required
 - `--state-file` maps to the right store root and run id, and omitting it means a new run
 - malformed `--state-file` values are usage errors (exit 2)
-- `main` runs offline on the fixture, returns 3 when `--target` is missing, and refuses
-  to reuse an existing run
+- `main` runs offline on the fixture, returns 3 when `--target` is missing and prints
+  the `--state-file` to resume with, resumes that run to exit 0 with `--target`, and
+  refuses to reuse a finished run
 - both runners complete with a mocked Gemini response, the graph sends gate feedback
   on a revision, and a missing Gemini key gives a configuration error
 
@@ -278,6 +314,12 @@ See the [Gemini quickstart](../../README.md#run-with-gemini) for an example.
 - a target that is pure noise is rejected by the outcome gate
 - input, configuration and unexpected errors each give the right `failure_class`
 - two runs on the same input give the same results
+- resume: a pause on either runner saves the question as the `ask_user` pending node;
+  `--target` resumes it to `completed` with the answer recorded, continuous sequence
+  numbers, and no pending node left; both runners give the same resumed summary, and it
+  matches a fresh run with `--target`; `--task` answers an ambiguous target; no answer,
+  or a changed `--seed` / `--max-iterations`, is refused and the run stays paused; an
+  answer that doesn't settle it pauses again; a Kaggle file question can't be resumed
 
 `tests/unit/test_datasets.py` proves (with a fake downloader, no network): ref and URL
 parsing, local files win and missing `.csv` paths never reach Kaggle, a download is
@@ -305,10 +347,10 @@ scikit-learn datasets offline and prints one line each.
   is no redacting store wrapper, so a future stage that copies an exception message
   or raw provider text into an event could leak it. `test_no_secrets.py` guards the
   current paths.
-- `--runner graph` is not the default yet: it switches once `resume_workflow` exists.
+- `--runner graph` is not the default.
   The parity test in `test_workflow_harness.py` checks both runners agree on
   `cars_small.csv`.
-- No resume: an existing run is refused rather than resumed.
+- Only a pause at `ask_user` resumes. A crashed or finished run is refused.
 - Kaggle competitions (`kaggle.com/competitions/...`) aren't supported, only datasets.
 - The cache doesn't notice a newer version of a Kaggle dataset; delete
   `<root>/datasets/owner/dataset/` to download again.
@@ -318,11 +360,16 @@ scikit-learn datasets offline and prints one line each.
 - The CLI returns a configuration error for `ollama`, `anthropic`, and `litellm`.
 - `RunConfig.state_file` in `agents/models.py` still defaults to the old
   `artifacts/scratchpad.json` and is not used by the CLI. Raised with Area B.
-- Resuming still requires `--dataset`. Checking that it matches the original run's
-  input digest (FR-019) belongs in the harness.
+- Resume checks that `--dataset` is the same string as the paused run's, not that the
+  file's SHA-256 is unchanged. The file is read again, and `manifest.json` records the
+  digest of what the resumed run used.
+- The fingerprint cache (`memory/fingerprint.py`) isn't used on resume. A paused run
+  never got as far as the search, so there's nothing to reuse.
 - The final summary is Area A's fixed-rule one; no live, model-written summary yet.
 
 ## Changelog
+- 2026-12-08: resume a run paused for `--target` or `--task` by rerunning with the same
+  `--state-file` and the answer, on either runner; the console prints the path to use
 - 2026-12-08: graph-runner acceptance tests, `mise run demo-graph`, and `--state-file`,
   `--target` and `--max-iterations` help that matches behavior
 - 2026-12-07: status updated for the docs freeze
