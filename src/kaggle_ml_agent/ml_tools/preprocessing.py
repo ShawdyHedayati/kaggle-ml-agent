@@ -264,7 +264,14 @@ def split_data(
     else:
         # Reuse the membership fixed before profiling (ADR 0006) instead of splitting again,
         # so the test rows are exactly the ones the profile and planner never saw.
-        train_positions, test_positions = assigned_positions
+        # A target can turn missing after the membership was fixed, for example "$20,000"
+        # text that the numeric coercion can't parse. Drop those rows from both sides, the
+        # same way rows with a blank target are dropped; membership doesn't change otherwise.
+        usable = has_target.to_numpy()
+        train_positions = [p for p in assigned_positions[0] if usable[p]]
+        test_positions = [p for p in assigned_positions[1] if usable[p]]
+        if not test_positions:
+            raise ValueError("The fixed final test split has no rows with a target.")
         X_train = df.iloc[train_positions].loc[:, features]
         X_test = df.iloc[test_positions].loc[:, features]
         y_train = df.iloc[train_positions][framing.target_column]

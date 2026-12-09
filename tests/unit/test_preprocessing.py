@@ -126,6 +126,30 @@ def test_split_records_policy_and_drops_missing_target():
     assert set(split.X_train.index).isdisjoint(split.X_test.index)
 
 
+def test_fixed_split_drops_targets_that_became_missing_after_assignment():
+    # The membership is fixed on the raw target; coercion can later turn some targets
+    # into NaN (unparseable "$" text). Those rows must leave both sides, not reach the fit.
+    df = _frame()
+    train, test = assign_split_positions(df, "y", TaskType.REGRESSION, seed=42)
+    df.loc[df.index[[train[0], test[0]]], "y"] = None
+
+    split = split_data(df, _framing(), assigned_positions=(train, test))
+
+    assert split.y_train.notna().all()
+    assert split.y_test.notna().all()
+    assert (split.summary.n_train, split.summary.n_test) == (len(train) - 1, len(test) - 1)
+    assert split.summary.n_dropped_missing_target == 2
+
+
+def test_fixed_split_with_no_usable_test_rows_is_refused():
+    df = _frame()
+    train, test = assign_split_positions(df, "y", TaskType.REGRESSION, seed=42)
+    df.loc[df.index[test], "y"] = None
+
+    with pytest.raises(ValueError, match="no rows with a target"):
+        split_data(df, _framing(), assigned_positions=(train, test))
+
+
 def test_split_is_reproducible_and_seeded():
     a = split_data(_frame(), _framing())
     b = split_data(_frame(), _framing())
